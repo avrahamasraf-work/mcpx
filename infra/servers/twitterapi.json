@@ -1,0 +1,18 @@
+{
+  "servers": {
+    "twitterapi": {
+      "enabled": true,
+      "command": "uv",
+      "args": [
+        "run",
+        "--script",
+        "/servers/twitterapi/server.py"
+      ],
+      "env": {
+        "TWITTERAPI_API_KEY": "${TWITTERAPI_API_KEY}",
+        "MCPX_LOG_DIR": "/var/log/mcpx"
+      },
+      "timeout": 60
+    }
+  }
+}

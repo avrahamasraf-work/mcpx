@@ -277,7 +277,7 @@ class McpStreamableClient:
         return resp.get("result", {}), ms
 
 
-DEFAULT_SERVERS = ["context7", "uv-time", "gemini-sound", "mcpx-logs"]
+DEFAULT_SERVERS = ["context7", "uv-time", "gemini-sound", "mcpx-logs", "twitterapi"]
 DEFAULT_GROUPS = ["ops"]
 
 
@@ -728,6 +728,84 @@ def run_gemini_sound_e2e(base_url: str, token: str, call_generate: bool) -> McpS
     return client
 
 
+def _parse_tool_json(result: dict[str, Any], label: str) -> dict[str, Any]:
+    assert not result.get("isError"), f"{label} returned error: {result}"
+    text = " ".join(str(c.get("text", "")) for c in result.get("content", [])).strip()
+    assert text, f"Expected non-empty content from {label}, got: {result}"
+    parsed = json.loads(text)
+    assert isinstance(parsed, dict), f"Expected JSON object from {label}, got: {type(parsed).__name__}"
+    return parsed
+
+
+def run_twitterapi_e2e(base_url: str, token: str) -> McpStreamableClient:
+    print("\n==> E2E test: twitterapi (local uv TwitterAPI.io read MCP)")
+    client = McpStreamableClient(f"{base_url}/twitterapi/mcp", token, timeout=45.0)
+    init_ms = client.initialize()
+    tools, list_ms = client.list_tools()
+    tool_names = [t.get("name") for t in tools]
+    expected_tools = [
+        "search_users",
+        "get_user",
+        "get_user_tweets",
+        "search_tweets",
+        "get_tweet_replies",
+        "get_tweet_thread",
+    ]
+    for expected in expected_tools:
+        assert expected in tool_names, f"Expected {expected} in twitterapi tools, got {tool_names}"
+
+    search_users_res, su_ms = client.call_tool("search_users", {"query": "OpenAI"})
+    search_users_data = _parse_tool_json(search_users_res, "twitterapi search_users")
+    assert search_users_data.get("users"), f"Expected matching users from search_users: {search_users_data}"
+
+    get_user_res, gu_ms = client.call_tool("get_user", {"username": "OpenAI"})
+    get_user_data = _parse_tool_json(get_user_res, "twitterapi get_user")
+    assert str(get_user_data.get("username", "")).lower() == "openai", (
+        f"Unexpected get_user response: {get_user_data}"
+    )
+
+    user_tweets_res, ut_ms = client.call_tool("get_user_tweets", {"username": "OpenAI"})
+    user_tweets_data = _parse_tool_json(user_tweets_res, "twitterapi get_user_tweets")
+    tweets = user_tweets_data.get("tweets") or []
+    assert tweets, f"Expected tweets from get_user_tweets: {user_tweets_data}"
+    sample_tweet = next(
+        (t for t in tweets if (t.get("metrics") or {}).get("replies", 0) > 0),
+        tweets[0],
+    )
+    sample_tweet_id = str(sample_tweet.get("id", ""))
+    assert sample_tweet_id.isdigit(), f"Expected numeric tweet id in get_user_tweets: {sample_tweet}"
+
+    search_tweets_res, st_ms = client.call_tool(
+        "search_tweets",
+        {"query": "from:OpenAI", "query_type": "Latest"},
+    )
+    search_tweets_data = _parse_tool_json(search_tweets_res, "twitterapi search_tweets")
+    assert search_tweets_data.get("tweets"), f"Expected tweets from search_tweets: {search_tweets_data}"
+
+    replies_res, rep_ms = client.call_tool(
+        "get_tweet_replies",
+        {"tweet_id": sample_tweet_id, "sort_by": "Relevance"},
+    )
+    replies_data = _parse_tool_json(replies_res, "twitterapi get_tweet_replies")
+    assert isinstance(replies_data.get("replies"), list), (
+        f"Expected replies list from get_tweet_replies: {replies_data}"
+    )
+
+    thread_res, thr_ms = client.call_tool("get_tweet_thread", {"tweet_id": sample_tweet_id})
+    thread_data = _parse_tool_json(thread_res, "twitterapi get_tweet_thread")
+    assert isinstance(thread_data.get("tweets"), list), (
+        f"Expected tweets list from get_tweet_thread: {thread_data}"
+    )
+
+    print(
+        f"    PASS  twitterapi initialize={init_ms:.1f}ms tools/list={list_ms:.1f}ms "
+        f"search_users={su_ms:.1f}ms get_user={gu_ms:.1f}ms get_user_tweets={ut_ms:.1f}ms "
+        f"search_tweets={st_ms:.1f}ms get_tweet_replies={rep_ms:.1f}ms(n={len(replies_data['replies'])}) "
+        f"get_tweet_thread={thr_ms:.1f}ms(n={len(thread_data['tweets'])})"
+    )
+    return client
+
+
 def run_generic_server_e2e(base_url: str, token: str, server_name: str) -> McpStreamableClient:
     print(f"\n==> E2E test: {server_name} (generic Streamable HTTP MCP)")
     client = McpStreamableClient(f"{base_url}/{server_name}/mcp", token)
@@ -757,6 +835,14 @@ def run_unified_e2e(base_url: str, token: str, active_servers: list[str]) -> Mcp
         "mcpx-logs": ["mcpx-logs__list_log_sources", "mcpx-logs__get_logs"],
         "context7": ["context7__resolve-library-id"],
         "gemini-sound": ["gemini-sound__gemini_sound_list_voices", "gemini-sound__gemini_generate_sound"],
+        "twitterapi": [
+            "twitterapi__search_users",
+            "twitterapi__get_user",
+            "twitterapi__get_user_tweets",
+            "twitterapi__search_tweets",
+            "twitterapi__get_tweet_replies",
+            "twitterapi__get_tweet_thread",
+        ],
     }
     for srv in active_servers:
         for expected in expected_by_server.get(srv, []):
@@ -1066,6 +1152,8 @@ def main() -> int:
             logs_client = run_mcpx_logs_e2e(base_url, args.token)
         elif server == "gemini-sound":
             run_gemini_sound_e2e(base_url, args.token, call_generate=args.call_gemini_sound)
+        elif server == "twitterapi":
+            run_twitterapi_e2e(base_url, args.token)
         else:
             run_generic_server_e2e(base_url, args.token, server)
 

@@ -14,12 +14,12 @@ MCPX is a self-hosted, HTTPS-protected Model Context Protocol (MCP) gateway runn
           │ /.well-known/*, /oauth/*            │ /mcp, /<server>/mcp, /groups/<group>/mcp
           ▼                                     ▼
    mcpx-oauth (:9100)              mcpx-gateway (:9000, stateless Streamable HTTP)
-   (OAuth 2.1 + PKCE + DCR)          ┌──────────┼──────────┬────────────┐
-                                     ▼          ▼          ▼            ▼
-                                 context7    uv-time  gemini-sound  mcpx-logs
-                               (remote HTTP)(uvx stdio)(uv stdio)   (uv stdio)
-                                                           │            │
-                                                           └─► /var/log/mcpx ◄─┘
+   (OAuth 2.1 + PKCE + DCR)        ┌──────────┼──────────┬────────────┬──────────┐
+                                   ▼          ▼          ▼            ▼          ▼
+                               context7    uv-time  gemini-sound  mcpx-logs  twitterapi
+                             (remote HTTP)(uvx stdio)(uv stdio)   (uv stdio) (uv stdio)
+                                                         │            │          │
+                                                         └────► /var/log/mcpx ◄──┘
                                                               (shared log volume)
 ```
 
@@ -41,6 +41,7 @@ MCPX is a self-hosted, HTTPS-protected Model Context Protocol (MCP) gateway runn
 | `uv-time` | `uvx` stdio | Current time & timezone conversion (`get_current_time`, `convert_time`) |
 | `gemini-sound` | Local `uv` stdio | Gemini text-to-speech WAV audio generation (`gemini_generate_sound`, `gemini_sound_list_voices`; default model `gemini-2.5-flash-preview-tts`) |
 | `mcpx-logs` | Local `uv` stdio | Gateway & server log inspection (`list_log_sources`, `get_logs`) |
+| `twitterapi` | Local `uv` stdio | X (Twitter) read-only data via TwitterAPI.io (`search_users`, `get_user`, `get_user_tweets`, `search_tweets`, `get_tweet_replies`, `get_tweet_thread`) |
 
 ---
 
@@ -90,6 +91,7 @@ Never commit secrets to git. All MCP gateway and server tokens live in `mcpx.mcp
 
 - `MCP_BEARER_TOKEN` — required Bearer token enforced by both Caddy (`mcpx-oauth` `forward_auth`) and `mcpx-gateway`.
 - `GEMINI_TOKEN` (or `GEMINI_API_KEY`) — API key used by `gemini-sound`.
+- `TWITTERAPI_API_KEY` — API key (`X-API-Key`) used by `twitterapi` for TwitterAPI.io.
 - Any additional tokens referenced via `${ENV_VAR}` by custom servers in `infra/servers/<name>.json`.
 
 ### 3. Deploy to GCP
