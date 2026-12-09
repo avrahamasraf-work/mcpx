@@ -39,7 +39,7 @@ MCPX is a self-hosted, HTTPS-protected Model Context Protocol (MCP) gateway runn
 | :--- | :--- | :--- |
 | `context7` | Remote Streamable HTTP | Up-to-date library documentation (`resolve-library-id`, `query-docs`) |
 | `uv-time` | `uvx` stdio | Current time & timezone conversion (`get_current_time`, `convert_time`) |
-| `gemini-sound` | Local `uv` stdio | Gemini text-to-speech WAV audio generation (`gemini_generate_sound`, `gemini_sound_list_voices`; default model `gemini-2.5-flash-preview-tts`) |
+| `gemini-sound` | Local `uv` stdio | Gemini text-to-speech WAV audio generation (`gemini_generate_sound` with optional Google Drive upload & public link, `gemini_sound_list_voices`; default model `gemini-3.8-flash-tts`) |
 | `mcpx-logs` | Local `uv` stdio | Gateway & server log inspection (`list_log_sources`, `get_logs`) |
 | `twitterapi` | Local `uv` stdio | X (Twitter) read-only data via TwitterAPI.io (`search_users`, `get_user`, `get_user_tweets`, `search_tweets`, `get_tweet_replies`, `get_tweet_thread`) |
 
@@ -90,7 +90,8 @@ Every file is the single source of truth for its entry—toggle `"enabled": true
 Never commit secrets to git. All MCP gateway and server tokens live in `mcpx.mcps.env` (stored in Google Drive folder `mcpx/` alongside `mcpx.agent.env` and `mcpx-agent-key.json`):
 
 - `MCP_BEARER_TOKEN` — required Bearer token enforced by both Caddy (`mcpx-oauth` `forward_auth`) and `mcpx-gateway`.
-- `GEMINI_TOKEN` (or `GEMINI_API_KEY`) — API key used by `gemini-sound`.
+- `GEMINI_TOKEN` — API key used by `gemini-sound`.
+- `GOOGLE_DRIVE_CLIENT_ID`, `GOOGLE_DRIVE_CLIENT_SECRET`, `GOOGLE_DRIVE_REFRESH_TOKEN`, and optional `GOOGLE_DRIVE_FOLDER_ID` — OAuth 2.0 credentials used by `gemini-sound` when `save_to_drive=true`.
 - `TWITTERAPI_API_KEY` — API key (`X-API-Key`) used by `twitterapi` for TwitterAPI.io.
 - Any additional tokens referenced via `${ENV_VAR}` by custom servers in `infra/servers/<name>.json`.
 

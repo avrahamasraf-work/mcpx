@@ -689,9 +689,14 @@ def run_gemini_sound_e2e(base_url: str, token: str, call_generate: bool) -> McpS
     voices_text = " ".join(str(c.get("text", "")) for c in voices_res.get("content", [])).strip()
     assert voices_text, f"Expected non-empty voice list from gemini_sound_list_voices, got: {voices_res}"
 
+    gen_tool = next(t for t in tools if t.get("name") == "gemini_generate_sound")
+    props = gen_tool.get("inputSchema", {}).get("properties", {})
+    for drive_param in ("save_to_drive", "drive_filename", "drive_folder_id", "share_public"):
+        assert drive_param in props, (
+            f"Expected {drive_param!r} in gemini_generate_sound inputSchema, got {sorted(props)}"
+        )
+
     if call_generate:
-        gen_tool = next(t for t in tools if t.get("name") == "gemini_generate_sound")
-        props = gen_tool.get("inputSchema", {}).get("properties", {})
         if "text" in props:
             gen_args: dict[str, Any] = {"text": "MCPX audio check."}
         elif "prompt" in props:

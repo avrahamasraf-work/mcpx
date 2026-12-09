@@ -38,7 +38,7 @@ This repository manages a remote, HTTPS-protected Model Context Protocol (MCP) g
 - `infra/servers/<name>.json` — Per-server `mcpx-gateway` definitions under `"servers"` (`context7.json`, `uv-time.json`, `gemini-sound.json`, `mcpx-logs.json`, `twitterapi.json`).
 - `infra/groups/<name>.json` — Per-group tool allow-list definitions under `"groups"` (`ops.json`), mapping each group name to `description` and `servers` (`{ "<server>": "*" | ["<tool>", ...] }`).
 - `infra/.env.example` — Non-secret environment variable template.
-- `servers/gemini-sound/` — Self-contained Python `uv` MCP server for Gemini text-to-speech (`gemini_generate_sound` returning WAV `AudioContent`, default model `gemini-2.5-flash-preview-tts`, and `gemini_sound_list_voices`).
+- `servers/gemini-sound/` — Self-contained Python `uv` MCP server for Gemini text-to-speech (`gemini_generate_sound` returning WAV `AudioContent` with optional Google Drive upload & public link sharing, default model `gemini-3.8-flash-tts`, and `gemini_sound_list_voices`).
 - `servers/mcpx-logs/` — Self-contained Python `uv` MCP server exposing `list_log_sources` and `get_logs(source, lines, search)` over `/var/log/mcpx`.
 - `servers/twitterapi/` — Self-contained Python `uv` MCP server for TwitterAPI.io (`search_users`, `get_user`, `get_user_tweets`, `search_tweets`, `get_tweet_replies`, `get_tweet_thread`) using `TWITTERAPI_API_KEY`.
 - `scripts/provision-gcp.sh` — Idempotently enables Compute Engine API, reserves static IP, sets firewall rules, and creates the VM.

@@ -257,7 +257,15 @@ sudo docker compose pull caddy mcpx-oauth </dev/null
 sudo docker compose build mcpx-gateway </dev/null
 sudo docker compose run -T --rm --no-deps mcpx-gateway --config /config/config.json --check-config </dev/null
 sudo docker compose up -d --remove-orphans </dev/null
-sudo docker compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile </dev/null
+for caddy_try in 1 2 3 4 5; do
+  if sudo docker compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile </dev/null; then
+    break
+  fi
+  if [ "${caddy_try}" -eq 5 ]; then
+    exit 1
+  fi
+  sleep 1
+done
 
 echo "==> Verifying uv, uvx, node, and npx inside mcpx-gateway container:"
 sudo docker compose exec -T mcpx-gateway uv --version </dev/null

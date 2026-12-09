@@ -3,40 +3,49 @@
 # dependencies = [
 #   "mcp>=2.0.0",
 #   "google-genai>=1.0.0",
+#   "google-auth>=2.29.0",
+#   "httpx>=0.27.0",
 # ]
 # ///
 """MCPX stdio MCP server for generating speech/audio via the Google Gemini API.
 
 Launched by mcpx-gateway via `uv run --script /servers/gemini-sound/server.py` and
 exposed behind Caddy HTTPS + Bearer auth at `/gemini-sound/mcp`. Uses
-GEMINI_API_KEY (or GEMINI_TOKEN) from the gateway environment and logs to
+GEMINI_TOKEN from the gateway environment, optionally saves generated WAV audio
+to Google Drive with a public link, and logs to
 `<MCPX_LOG_DIR>/servers/gemini-sound.log` plus stderr.
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
+from datetime import datetime, timezone
 from functools import lru_cache
-import io
+import json
 import logging
 from logging.handlers import RotatingFileHandler
+import mimetypes
 import os
 from pathlib import Path
-import re
+import secrets
 import sys
-import wave
 
+import httpx
 from mcp import types as mcp_types
 from mcp.server.mcpserver import MCPServer
 
 SERVER_NAME = "gemini-sound"
 DEFAULT_MODEL = (
-    (os.environ.get("GEMINI_SOUND_MODEL") or "").strip() or "gemini-2.5-flash-preview-tts"
+    (os.environ.get("GEMINI_SOUND_MODEL") or "").strip() or "gemini-3.8-flash-tts"
 )
 DEFAULT_VOICE = "Kore"
-DEFAULT_PCM_RATE = 24000
 LOG_MAX_BYTES = 5 * 1024 * 1024
 LOG_BACKUP_COUNT = 3
+
+GOOGLE_OAUTH_TOKEN_URI = "https://oauth2.googleapis.com/token"
+GOOGLE_DRIVE_UPLOAD_URL = "https://www.googleapis.com/upload/drive/v3/files"
+GOOGLE_DRIVE_FILES_URL = "https://www.googleapis.com/drive/v3/files"
 
 PREBUILT_VOICES: tuple[str, ...] = (
     "Kore",
@@ -48,8 +57,6 @@ PREBUILT_VOICES: tuple[str, ...] = (
     "Orus",
     "Zephyr",
 )
-
-RATE_PATTERN = re.compile(r"rate=(\d+)", re.IGNORECASE)
 
 
 def _configure_logging() -> logging.Logger:
@@ -89,56 +96,19 @@ mcp = MCPServer(SERVER_NAME)
 
 
 @lru_cache(maxsize=1)
-def _build_client(api_key: str, use_vertexai: bool) -> object:
+def _build_client(api_key: str) -> object:
     from google import genai
 
-    if use_vertexai:
-        return genai.Client(vertexai=True, api_key=api_key)
     return genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
 
 
 def _get_client() -> object:
-    api_key = (os.environ.get("GEMINI_API_KEY") or "").strip() or (
-        os.environ.get("GEMINI_TOKEN") or ""
-    ).strip()
+    api_key = (os.environ.get("GEMINI_TOKEN") or "").strip()
     if not api_key:
         raise RuntimeError(
-            "GEMINI_API_KEY (or GEMINI_TOKEN) is not set. "
-            "Add it to your gateway .env before calling gemini-sound tools."
+            "GEMINI_TOKEN is not set. Add it to mcpx.mcps.env before calling gemini-sound tools."
         )
-    use_vertexai = os.environ.get("GEMINI_USE_VERTEXAI", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-    )
-    return _build_client(api_key, use_vertexai)
-
-
-def _parse_sample_rate(mime_type: str) -> int:
-    match = RATE_PATTERN.search(mime_type)
-    if match:
-        rate = int(match.group(1))
-        if rate > 0:
-            return rate
-    return DEFAULT_PCM_RATE
-
-
-def _wrap_pcm_as_wav(pcm_bytes: bytes, sample_rate: int) -> bytes:
-    buffer = io.BytesIO()
-    with wave.open(buffer, "wb") as wav_file:
-        wav_file.setnchannels(1)
-        wav_file.setsampwidth(2)
-        wav_file.setframerate(sample_rate)
-        wav_file.writeframes(pcm_bytes)
-    return buffer.getvalue()
-
-
-def _is_raw_pcm(mime_type: str) -> bool:
-    normalized = mime_type.strip().lower()
-    if not normalized:
-        return True
-    base_mime = normalized.split(";", 1)[0].strip()
-    return base_mime in ("audio/l16", "audio/pcm", "audio/raw") or "pcm" in base_mime
+    return _build_client(api_key)
 
 
 def _extract_audio_from_response(response: object) -> tuple[bytes, str]:
@@ -161,18 +131,168 @@ def _extract_audio_from_response(response: object) -> tuple[bytes, str]:
     raise RuntimeError("Gemini response did not include any inline audio data.")
 
 
+def _build_drive_credentials() -> object:
+    """Build Google Drive OAuth 2.0 credentials from environment variables."""
+    from google.oauth2 import credentials as oauth2_credentials
+
+    client_id = (os.environ.get("GOOGLE_DRIVE_CLIENT_ID") or "").strip()
+    client_secret = (os.environ.get("GOOGLE_DRIVE_CLIENT_SECRET") or "").strip()
+    refresh_token = (os.environ.get("GOOGLE_DRIVE_REFRESH_TOKEN") or "").strip()
+    token_uri = (os.environ.get("GOOGLE_DRIVE_TOKEN_URI") or "").strip() or GOOGLE_OAUTH_TOKEN_URI
+
+    if not (client_id and client_secret and refresh_token):
+        raise RuntimeError(
+            "Google Drive credentials are not configured. Set "
+            "GOOGLE_DRIVE_CLIENT_ID, GOOGLE_DRIVE_CLIENT_SECRET, and GOOGLE_DRIVE_REFRESH_TOKEN "
+            "in mcpx.mcps.env."
+        )
+
+    return oauth2_credentials.Credentials(
+        token=None,
+        refresh_token=refresh_token,
+        token_uri=token_uri,
+        client_id=client_id,
+        client_secret=client_secret,
+    )
+
+
+async def _get_drive_access_token() -> str:
+    from google.auth.transport.requests import Request
+
+    creds = _build_drive_credentials()
+
+    def _refresh() -> str:
+        creds.refresh(Request())
+        token = getattr(creds, "token", None)
+        if not token:
+            raise RuntimeError("Failed to obtain Google Drive access token.")
+        return str(token)
+
+    return await asyncio.to_thread(_refresh)
+
+
+def _build_drive_filename(drive_filename: str | None, mime_type: str) -> str:
+    ext = ".wav" if mime_type == "audio/wav" else (mimetypes.guess_extension(mime_type) or ".wav")
+    cleaned = (drive_filename or "").strip()
+    if cleaned:
+        cleaned = Path(cleaned).name
+        if "." not in cleaned:
+            cleaned = f"{cleaned}{ext}"
+        return cleaned
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    return f"gemini-sound-{stamp}-{secrets.token_hex(3)}{ext}"
+
+
+async def _upload_to_google_drive(
+    audio_bytes: bytes,
+    mime_type: str,
+    drive_filename: str | None,
+    drive_folder_id: str | None,
+    share_public: bool,
+) -> dict[str, object]:
+    access_token = await _get_drive_access_token()
+    filename = _build_drive_filename(drive_filename, mime_type)
+    folder_id = (drive_folder_id or "").strip() or (
+        os.environ.get("GOOGLE_DRIVE_FOLDER_ID") or ""
+    ).strip()
+
+    metadata: dict[str, object] = {
+        "name": filename,
+        "mimeType": mime_type,
+    }
+    if folder_id:
+        metadata["parents"] = [folder_id]
+
+    boundary = f"mcpx-{secrets.token_hex(12)}"
+    metadata_bytes = json.dumps(metadata).encode("utf-8")
+    multipart_body = (
+        f"--{boundary}\r\n"
+        f"Content-Type: application/json; charset=UTF-8\r\n\r\n"
+    ).encode("utf-8") + metadata_bytes + (
+        f"\r\n--{boundary}\r\n"
+        f"Content-Type: {mime_type}\r\n\r\n"
+    ).encode("utf-8") + audio_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+    auth_headers = {"Authorization": f"Bearer {access_token}"}
+
+    async with httpx.AsyncClient(timeout=60.0) as http_client:
+        upload_resp = await http_client.post(
+            GOOGLE_DRIVE_UPLOAD_URL,
+            params={
+                "uploadType": "multipart",
+                "supportsAllDrives": "true",
+                "fields": "id,name,webViewLink,webContentLink",
+            },
+            headers={
+                **auth_headers,
+                "Content-Type": f"multipart/related; boundary={boundary}",
+            },
+            content=multipart_body,
+        )
+        if upload_resp.status_code >= 400:
+            raise RuntimeError(
+                f"Google Drive upload failed (HTTP {upload_resp.status_code}): "
+                f"{upload_resp.text[:500]}"
+            )
+        file_info = upload_resp.json()
+        file_id = file_info["id"]
+
+        if share_public:
+            perm_resp = await http_client.post(
+                f"{GOOGLE_DRIVE_FILES_URL}/{file_id}/permissions",
+                params={"supportsAllDrives": "true"},
+                headers={**auth_headers, "Content-Type": "application/json"},
+                json={"role": "reader", "type": "anyone"},
+            )
+            if perm_resp.status_code >= 400:
+                raise RuntimeError(
+                    f"Google Drive public sharing failed for file {file_id} "
+                    f"(HTTP {perm_resp.status_code}): {perm_resp.text[:500]}"
+                )
+
+    web_view_link = file_info.get("webViewLink") or f"https://drive.google.com/file/d/{file_id}/view"
+    download_link = (
+        file_info.get("webContentLink")
+        or f"https://drive.google.com/uc?id={file_id}&export=download"
+    )
+    logger.info(
+        "Uploaded sound to Google Drive file_id=%s name=%s public=%s folder=%s",
+        file_id,
+        file_info.get("name", filename),
+        share_public,
+        folder_id or "root",
+    )
+    return {
+        "file_id": file_id,
+        "file_name": file_info.get("name", filename),
+        "mime_type": mime_type,
+        "bytes": len(audio_bytes),
+        "public": share_public,
+        "web_view_link": web_view_link,
+        "download_link": download_link,
+    }
+
+
 @mcp.tool()
 async def gemini_generate_sound(
     text: str,
     voice: str = DEFAULT_VOICE,
     model: str | None = None,
-) -> mcp_types.AudioContent:
+    save_to_drive: bool = False,
+    drive_filename: str | None = None,
+    drive_folder_id: str | None = None,
+    share_public: bool = True,
+) -> list[mcp_types.AudioContent | mcp_types.TextContent]:
     """Generate spoken audio from text using Google Gemini and return playable WAV audio.
 
     Args:
         text: The text prompt or script to synthesize into audio.
         voice: Gemini prebuilt voice name (defaults to Kore).
-        model: Optional Gemini TTS model name (defaults to GEMINI_SOUND_MODEL or gemini-2.5-flash-preview-tts).
+        model: Optional Gemini TTS model name (defaults to GEMINI_SOUND_MODEL or gemini-3.8-flash-tts).
+        save_to_drive: If true, upload the generated audio to Google Drive and return the link alongside the audio.
+        drive_filename: Optional filename for the Google Drive file (defaults to timestamped gemini-sound-*.wav).
+        drive_folder_id: Optional Google Drive folder ID (defaults to GOOGLE_DRIVE_FOLDER_ID env var or Drive root).
+        share_public: When save_to_drive is true, grant anyone-with-link read access (defaults to true).
     """
     from google.genai import types as genai_types
 
@@ -180,10 +300,11 @@ async def gemini_generate_sound(
     chosen_voice = (voice or "").strip() or DEFAULT_VOICE
 
     logger.info(
-        "Generating sound model=%s voice=%s text_len=%d",
+        "Generating sound model=%s voice=%s text_len=%d save_to_drive=%s",
         chosen_model,
         chosen_voice,
         len(text),
+        save_to_drive,
     )
 
     try:
@@ -205,15 +326,9 @@ async def gemini_generate_sound(
             config=config,
         )
 
-        raw_bytes, mime_type = _extract_audio_from_response(response)
-        if _is_raw_pcm(mime_type):
-            sample_rate = _parse_sample_rate(mime_type)
-            wav_bytes = _wrap_pcm_as_wav(raw_bytes, sample_rate)
-            output_mime = "audio/wav"
-        else:
-            wav_bytes = raw_bytes
-            base_mime = mime_type.split(";", 1)[0].strip().lower()
-            output_mime = "audio/wav" if base_mime in ("audio/wav", "audio/x-wav") else base_mime
+        wav_bytes, mime_type = _extract_audio_from_response(response)
+        base_mime = mime_type.split(";", 1)[0].strip().lower()
+        output_mime = "audio/wav" if base_mime in ("", "audio/wav", "audio/x-wav") else base_mime
     except Exception:
         logger.exception("Failed generating sound model=%s voice=%s", chosen_model, chosen_voice)
         raise
@@ -228,11 +343,36 @@ async def gemini_generate_sound(
     )
 
     encoded_audio = base64.b64encode(wav_bytes).decode("ascii")
-    return mcp_types.AudioContent(
-        type="audio",
-        data=encoded_audio,
-        mimeType=output_mime,
-    )
+    results: list[mcp_types.AudioContent | mcp_types.TextContent] = [
+        mcp_types.AudioContent(
+            type="audio",
+            data=encoded_audio,
+            mimeType=output_mime,
+        )
+    ]
+
+    if save_to_drive:
+        try:
+            drive_result = await _upload_to_google_drive(
+                audio_bytes=wav_bytes,
+                mime_type=output_mime,
+                drive_filename=drive_filename,
+                drive_folder_id=drive_folder_id,
+                share_public=share_public,
+            )
+            drive_result["model"] = chosen_model
+            drive_result["voice"] = chosen_voice
+            results.append(
+                mcp_types.TextContent(
+                    type="text",
+                    text=json.dumps(drive_result, indent=2),
+                )
+            )
+        except Exception:
+            logger.exception("Failed uploading generated sound to Google Drive")
+            raise
+
+    return results
 
 
 @mcp.tool()
