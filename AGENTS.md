@@ -13,7 +13,7 @@ This repository manages a remote, HTTPS-protected Model Context Protocol (MCP) g
   - Reverse Proxy & Auth: `caddy:2.11.9-alpine` provides automatic Let's Encrypt HTTPS, routes OAuth 2.1 endpoints (`/.well-known/*`, `/oauth/*`) to `mcpx-oauth:9100`, and guards all MCP/health routes via `forward_auth` (`mcpx-oauth` accepts either static `MCP_BEARER_TOKEN` or OAuth 2.1 PKCE JWTs, returning `401` with RFC 9728 `WWW-Authenticate: Bearer resource_metadata=...` otherwise).
 - **MCP Gateway:** `mcpx-gateway` — custom Python MCP gateway built on the official `mcp` Python SDK, Starlette, and Uvicorn (`infra/gateway/`, `python:3.13-slim` image with `uv`/`uvx` and Node.js 22/`npx`) running on internal Docker network port `9000` (never exposed directly to the public internet).
 - **Enabled Servers & Groups (static config):**
-  - Servers (`infra/servers/<name>.json`, controlled by `"enabled": true|false`): `context7`, `uv-time`, `gemini-sound`, `mcpx-logs`, `twitterapi`.
+  - Servers (`infra/servers/<name>.json`, controlled by `"enabled": true|false`): `context7`, `uv-time`, `gemini-sound`, `mcpx-logs`, `twitterapi`, `huji-slurm`.
   - Groups (`infra/groups/<name>.json`, controlled by `"enabled": true|false`): `ops`.
 - **Transport & Endpoints (stateless `streamable-http`):**
   - **Unified:** `https://<MCP_SUBDOMAIN>/mcp` — aggregates all enabled servers with `<server>__<tool>` namespaced tools and prompts.
@@ -30,22 +30,25 @@ This repository manages a remote, HTTPS-protected Model Context Protocol (MCP) g
   - `testing` — Integration, CLI, and E2E testing over trivial unit tests.
   - `grow-autonomy` — Improving agent instructions and system structure from root causes.
   - `audit-agent-context` — Read-only audit of repo instructions, skills, and context quality (manual invocation).
-- `infra/docker-compose.yml` — Runs `mcpx-gateway` (built from `./gateway`, internal `:9000`) + `mcpx-oauth` (internal `:9100`) + `caddy` (ports `80`/`443`) with pinned image versions, memory limits, log rotation, `no-new-privileges`, shared `/var/log/mcpx` volume, and persistent `oauth-data`, `uv-cache`, `npm-cache`, and Caddy TLS volumes.
+- `infra/docker-compose.yml` — Runs `mcpx-gateway` (built from `./gateway`, internal `:9000`) + `mcpx-oauth` (internal `:9100`) + `caddy` (ports `80`/`443`) with pinned image versions, memory limits, log rotation, `no-new-privileges`, shared `/var/log/mcpx` volume, and persistent `oauth-data`, `uv-cache`, `npm-cache`, `ssh-known-hosts`, and Caddy TLS volumes.
 - `infra/Caddyfile` — Automatic HTTPS + `mcpx-oauth` `forward_auth` guard + OAuth 2.1 public route forwarding + streaming reverse proxy (`flush_interval -1`) to `mcpx-gateway:9000`.
 - `infra/config.json` — Base `mcpx-gateway` configuration (`gateway` settings including `authTokens`, plus empty `servers` and `groups` merged at build/deploy time).
 - `infra/gateway/` — Custom Python MCP gateway (`Dockerfile` based on `python:3.13-slim-bookworm` + `uv`/`uvx` + Node.js 22/`npx`, `pyproject.toml`, and `mcpx_gateway/` package: `app.py`, `config.py`, `main.py`, `router.py`, `upstream.py`).
 - `infra/oauth/server.py` — Pure-stdlib Python OAuth 2.1 Authorization Server (RFC 9728, RFC 8414, RFC 7591 DCR, static Client ID/Secret, PKCE `S256`, refresh-token rotation, RFC 7009 revocation) and Caddy `forward_auth` verifier.
-- `infra/servers/<name>.json` — Per-server `mcpx-gateway` definitions under `"servers"` (`context7.json`, `uv-time.json`, `gemini-sound.json`, `mcpx-logs.json`, `twitterapi.json`).
+- `infra/servers/<name>.json` — Per-server `mcpx-gateway` definitions under `"servers"` (`context7.json`, `uv-time.json`, `gemini-sound.json`, `mcpx-logs.json`, `twitterapi.json`, `huji-slurm.json`).
 - `infra/groups/<name>.json` — Per-group tool allow-list definitions under `"groups"` (`ops.json`), mapping each group name to `description` and `servers` (`{ "<server>": "*" | ["<tool>", ...] }`).
 - `infra/.env.example` — Non-secret environment variable template.
+- `servers/mcp-code-standards.md` — Coding, async, `ToolError`, logging, and secret-hygiene standard for all repo-hosted MCP servers under `servers/`.
 - `servers/gemini-sound/` — Self-contained Python `uv` MCP server for Gemini text-to-speech (`gemini_generate_sound` returning WAV `AudioContent` with optional Google Drive upload & public link sharing, default model `gemini-3.8-flash-tts`, and `gemini_sound_list_voices`).
 - `servers/mcpx-logs/` — Self-contained Python `uv` MCP server exposing `list_log_sources` and `get_logs(source, lines, search)` over `/var/log/mcpx`.
 - `servers/twitterapi/` — Self-contained Python `uv` MCP server for TwitterAPI.io (`search_users`, `get_user`, `get_user_tweets`, `search_tweets`, `get_tweet_replies`, `get_tweet_thread`) using `TWITTERAPI_API_KEY`.
+- `servers/huji-slurm/` — Self-contained Python `uv` MCP server for HUJI CS Slurm (`phoenix`) over persistent two-hop SSH (`bava.cs.huji.ac.il` OTP → `phoenix-gw.cs.huji.ac.il` password), with TOFU host-key pinning and 9 tools (`connect`, `connection_status`, `disconnect`, `submit_job`, `job_status`, `list_jobs`, `cancel_job`, `read_file`, `cluster_info`).
 - `scripts/provision-gcp.sh` — Idempotently enables Compute Engine API, reserves static IP, sets firewall rules, and creates the VM.
 - `scripts/mcp-servers.sh` — Config builder and deployment entrypoint (`list`, `list-groups`, `build-config`, `start`/`deploy`); discovers enabled entries from `infra/servers/*.json` and `infra/groups/*.json` via each file's `"enabled"` flag, merges them with `infra/config.json`, validates group server references, and invokes `scripts/deploy-vm.sh` with `MCPS_ENV_FILE`.
 - `scripts/deploy-vm.sh` — Verifies DNS, configures 2 GB `/swapfile` + Docker, uploads `infra/gateway/`, configs, `servers/`, and `.env`, validates `config.json`, builds and starts Docker Compose, verifies `uv`/`uvx`, checks HTTPS auth (`401` vs `200`), and runs `scripts/e2e-test.py`.
 - `scripts/inspect.sh` — Client-side observability tool: `--list` prints tools/descriptions across all enabled servers, and default mode launches Anthropic's interactive MCP Inspector web UI with temporary `chmod 600` config.
-- `scripts/e2e-test.py` — Live E2E integration test & latency profiler against `https://<MCP_SUBDOMAIN>` (auth checks, OAuth 2.1 flow, `/_healthz` & `/_readyz`, real MCP `initialize`/`tools/list`/`tools/call` across `/mcp`, `/<server>/mcp`, and `/groups/<name>/mcp` on `uv-time`, `context7`, `mcpx-logs` including `mcpx-gateway` log source, and `gemini-sound`, plus p50/p95 latency budgets).
+- `scripts/mcp-call.py` — Stdlib-only Streamable HTTP CLI caller for invoking any MCP tool during debugging (`--stdin` keeps OTPs and secrets out of shell history/`argv`).
+- `scripts/e2e-test.py` — Live E2E integration test & latency profiler against `https://<MCP_SUBDOMAIN>` (auth checks, OAuth 2.1 flow, `/_healthz` & `/_readyz`, real MCP `initialize`/`tools/list`/`tools/call` across `/mcp`, `/<server>/mcp`, and `/groups/<name>/mcp` on `uv-time`, `context7`, `mcpx-logs` including `mcpx-gateway` log source, `gemini-sound`, `twitterapi`, and `huji-slurm`, plus p50/p95 latency budgets).
 
 ## Security & Secret Hygiene Rules
 
@@ -115,7 +118,7 @@ rm -rf "$WORK_TMP"
 
 ### 5. Adding New MCP Servers & Tool Groups
 - **Per-server config:** create `infra/servers/<name>.json` with `"enabled": true` and the `mcpx-gateway` server definition under `"servers"` (`url` + `transportType` for remote servers, or `command: "uv"` / `"uvx"` + `args` for stdio servers). Toggle `"enabled": false` in the same file to disable it.
-- **Repo-hosted `uv` servers:** place scripts in `servers/<name>/server.py` using PEP 723 inline script metadata and run via `uv run --script /servers/<name>/server.py` so `/servers` stays mounted `:ro` and dependencies cache in `uv-cache`.
+- **Repo-hosted `uv` servers:** follow `servers/mcp-code-standards.md`; place scripts in `servers/<name>/server.py` using PEP 723 inline script metadata and run via `uv run --script /servers/<name>/server.py` so `/servers` stays mounted `:ro` and dependencies cache in `uv-cache`.
 - **Tool groups:** create `infra/groups/<group-name>.json` with `"groups": { "<group-name>": { "enabled": true, "description": "...", "servers": { "<server>": "*" | ["<tool>", ...] } } }`. Toggle `"enabled": false` in the same file to disable it.
 - **Secrets:** reference secrets via `${ENV_VAR}` in `infra/servers/<name>.json` (`mcpx-gateway` expands env vars from the container environment) and store real values only in `mcpx.mcps.env` inside Drive folder `mcpx/` and `~/mcp-server/.env` (`chmod 600`) on the VM.
 
@@ -125,7 +128,7 @@ This repository intentionally uses **only E2E and integration tests** (no unit t
 - **Static config & script checks:**
   - `python3 -c "import yaml; yaml.safe_load(open('infra/docker-compose.yml'))"`
   - `jq empty .agents/environment.json infra/config.json infra/servers/*.json infra/groups/*.json`
-  - `python3 -m py_compile infra/gateway/mcpx_gateway/*.py infra/oauth/server.py servers/*/*.py scripts/e2e-test.py`
+  - `python3 -m py_compile infra/gateway/mcpx_gateway/*.py infra/oauth/server.py servers/*/*.py scripts/e2e-test.py scripts/mcp-call.py`
   - `bash -n .agents/setup.sh scripts/provision-gcp.sh scripts/mcp-servers.sh scripts/deploy-vm.sh scripts/inspect.sh`
 - **Live E2E integration tests & latency profiling:**
   ```bash
@@ -137,3 +140,16 @@ This repository intentionally uses **only E2E and integration tests** (no unit t
   2. Authorized `/_healthz` and `/_readyz` return `200` with zero unhealthy servers.
   3. Full MCP Streamable HTTP handshake (`initialize` → `tools/list` → `tools/call`) across unified (`/mcp`), per-server (`/<server>/mcp`), and group (`/groups/<name>/mcp`) endpoints on `uv-time`, `context7`, `mcpx-logs` (`list_log_sources` + `get_logs` for `mcpx-gateway` and `mcpx-logs`), and `gemini-sound` (`gemini_sound_list_voices`, plus WAV `AudioContent` check with `--call-gemini-sound`).
   4. Multi-iteration latency profile (`min` / `p50` / `avg` / `p95` / `max` in ms) with configurable p95 latency budgets.
+
+### 7. Connecting to & Debugging `huji-slurm`
+1. **Connecting to HUJI (`phoenix`):**
+   - Check `connection_status` first (`login_configured`, `password_configured`, `work_dir`, `pinned_hosts`, `last_auth_details`, `last_error`).
+   - Never ask for an OTP before a deploy completes (OTPs expire in ~30 s and any gateway restart drops the session). Once deployed and ready, ask the user for a fresh 6-digit OTP and call `connect(otp)` immediately via MCP or `printf '{"otp":"..."}' | AGENT_ENV_FILE=... MCPS_ENV_FILE=... python3 scripts/mcp-call.py huji-slurm connect --stdin`.
+   - **Never retry a failed login:** inspect `stage` (`tcp` / `host_key` / `otp` / `password`) and `auth_details` (`auth_methods_attempted`, `kbdint_challenges`, `auth_banners`), fix the root cause, and ask the user for a new OTP.
+2. **Debugging SSH, gateway, or server issues:**
+   - Call `connection_status` for `last_auth_details`, `last_command`, `last_error`, and `pinned_hosts`.
+   - Inspect live logs over MCP via `mcpx-logs` (`get_logs(source="huji-slurm", lines=100)` and `get_logs(source="mcpx-gateway", lines=100, search="huji-slurm")`) or via `scripts/mcp-call.py mcpx-logs get_logs '{"source":"huji-slurm","lines":100}'`.
+   - Confirm `bava.cs.huji.ac.il:22` returns an SSH banner from both the VM and `sudo docker exec mcpx-gateway`; on `host_key` errors, inspect `/var/lib/mcpx-ssh/known_hosts` inside `mcpx-gateway`.
+3. **Debugging Slurm jobs:**
+   - Use `cluster_info` (`slimits`, `nquota`, `sinfo -o '%P %l %G'`), `list_jobs`, `job_status(job_ids)`, and `read_file(path, tail_lines=100)` for logs under `$HUJI_WORK_DIR`.
+   - HUJI rejects plain `--gres=gpu:1`; always specify GPU type or group (`--gres=gpu:l40s:1` or `--gres=gg:g0:1`), and use `--killable --requeue` for quota-free killable jobs.

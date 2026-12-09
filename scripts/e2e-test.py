@@ -277,7 +277,7 @@ class McpStreamableClient:
         return resp.get("result", {}), ms
 
 
-DEFAULT_SERVERS = ["context7", "uv-time", "gemini-sound", "mcpx-logs", "twitterapi"]
+DEFAULT_SERVERS = ["context7", "uv-time", "gemini-sound", "mcpx-logs", "twitterapi", "huji-slurm"]
 DEFAULT_GROUPS = ["ops"]
 
 
@@ -811,6 +811,48 @@ def run_twitterapi_e2e(base_url: str, token: str) -> McpStreamableClient:
     return client
 
 
+def run_huji_slurm_e2e(base_url: str, token: str) -> McpStreamableClient:
+    print("\n==> E2E test: huji-slurm (local uv HUJI Slurm SSH MCP, disconnected check)")
+    client = McpStreamableClient(f"{base_url}/huji-slurm/mcp", token, timeout=45.0)
+    init_ms = client.initialize()
+    tools, list_ms = client.list_tools()
+    tool_names = [t.get("name") for t in tools]
+    expected_tools = [
+        "connect",
+        "connection_status",
+        "disconnect",
+        "submit_job",
+        "job_status",
+        "list_jobs",
+        "cancel_job",
+        "read_file",
+        "cluster_info",
+    ]
+    for expected in expected_tools:
+        assert expected in tool_names, f"Expected {expected} in huji-slurm tools, got {tool_names}"
+
+    status_res, st_ms = client.call_tool("connection_status", {})
+    status_data = _parse_tool_json(status_res, "huji-slurm connection_status")
+    assert status_data.get("status") == "down" and status_data.get("connected") is False, (
+        f"Expected huji-slurm connection_status down before connect, got: {status_data}"
+    )
+
+    jobs_res, lj_ms = client.call_tool("list_jobs", {})
+    assert jobs_res.get("isError") is True, (
+        f"Expected list_jobs while disconnected to return isError=True, got: {jobs_res}"
+    )
+    err_text = " ".join(str(c.get("text", "")) for c in jobs_res.get("content", []))
+    assert "not connected: ask the user for a new OTP and call connect" in err_text, (
+        f"Unexpected disconnected error message from list_jobs: {err_text!r}"
+    )
+
+    print(
+        f"    PASS  huji-slurm initialize={init_ms:.1f}ms tools/list={list_ms:.1f}ms "
+        f"connection_status={st_ms:.1f}ms(down) list_jobs_guard={lj_ms:.1f}ms tools={tool_names}"
+    )
+    return client
+
+
 def run_generic_server_e2e(base_url: str, token: str, server_name: str) -> McpStreamableClient:
     print(f"\n==> E2E test: {server_name} (generic Streamable HTTP MCP)")
     client = McpStreamableClient(f"{base_url}/{server_name}/mcp", token)
@@ -847,6 +889,17 @@ def run_unified_e2e(base_url: str, token: str, active_servers: list[str]) -> Mcp
             "twitterapi__search_tweets",
             "twitterapi__get_tweet_replies",
             "twitterapi__get_tweet_thread",
+        ],
+        "huji-slurm": [
+            "huji-slurm__connect",
+            "huji-slurm__connection_status",
+            "huji-slurm__disconnect",
+            "huji-slurm__submit_job",
+            "huji-slurm__job_status",
+            "huji-slurm__list_jobs",
+            "huji-slurm__cancel_job",
+            "huji-slurm__read_file",
+            "huji-slurm__cluster_info",
         ],
     }
     for srv in active_servers:
@@ -1159,6 +1212,8 @@ def main() -> int:
             run_gemini_sound_e2e(base_url, args.token, call_generate=args.call_gemini_sound)
         elif server == "twitterapi":
             run_twitterapi_e2e(base_url, args.token)
+        elif server == "huji-slurm":
+            run_huji_slurm_e2e(base_url, args.token)
         else:
             run_generic_server_e2e(base_url, args.token, server)
 

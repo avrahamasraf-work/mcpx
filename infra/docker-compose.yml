@@ -31,6 +31,7 @@ services:
       - uv-cache:/root/.cache/uv
       - npm-cache:/root/.npm
       - mcpx-logs:/var/log/mcpx
+      - ssh-known-hosts:/var/lib/mcpx-ssh
     expose:
       - "9000"
     healthcheck:
@@ -119,6 +120,7 @@ volumes:
   uv-cache:
   npm-cache:
   mcpx-logs:
+  ssh-known-hosts:
 
 networks:
   mcp-net:

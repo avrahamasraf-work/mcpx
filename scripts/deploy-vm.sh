@@ -280,21 +280,27 @@ REMOTE_START
 
 echo "==> Waiting for HTTPS TLS certificate & readiness on https://${MCP_SUBDOMAIN}/_readyz ..."
 READY=0
-for attempt in $(seq 1 24); do
-  CODE="$(curl -sS --connect-timeout 5 --max-time 15 -o /dev/null -w '%{http_code}' \
+for attempt in $(seq 1 48); do
+  RESP="$(curl -sS --connect-timeout 5 --max-time 15 -w '\n%{http_code}' \
     -H "Authorization: Bearer ${MCP_BEARER_TOKEN}" \
-    "https://${MCP_SUBDOMAIN}/_readyz" 2>/dev/null)" || CODE="000"
-  if [ "${CODE}" = "200" ]; then
-    echo "    Ready! (HTTP 200)"
+    "https://${MCP_SUBDOMAIN}/_readyz" 2>/dev/null)" || RESP=$'\n000'
+  CODE="${RESP##*$'\n'}"
+  BODY="${RESP%$'\n'*}"
+  READY_STATE=""
+  if [ -n "${BODY}" ] && [ "${BODY}" != "${CODE}" ]; then
+    READY_STATE="$(printf '%s\n' "${BODY}" | jq -r '.status // ""' 2>/dev/null || true)"
+  fi
+  if [ "${CODE}" = "200" ] && [ "${READY_STATE}" = "ready" ]; then
+    echo "    Ready! (HTTP 200, status=ready)"
     READY=1
     break
   fi
-  echo "    Attempt ${attempt}/24: HTTP ${CODE} (waiting for TLS/readiness...)"
+  echo "    Attempt ${attempt}/48: HTTP ${CODE} (status=${READY_STATE:-unknown}, waiting for TLS/readiness...)"
   sleep 5
 done
 
 if [ "${READY}" -ne 1 ]; then
-  echo "ERROR: Timed out waiting for https://${MCP_SUBDOMAIN}/_readyz to return HTTP 200." >&2
+  echo "ERROR: Timed out waiting for https://${MCP_SUBDOMAIN}/_readyz to return HTTP 200 (status=ready)." >&2
   echo "Inspect remote container logs with:" >&2
   echo "  gcloud compute ssh ${VM_NAME} --zone=${GCP_ZONE} --project=${GCP_PROJECT_ID} --command='cd ~/mcp-server && sudo docker compose logs --tail=50'" >&2
   exit 1

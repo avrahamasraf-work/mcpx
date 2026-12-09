@@ -1,0 +1,21 @@
+{
+  "servers": {
+    "huji-slurm": {
+      "enabled": true,
+      "command": "uv",
+      "args": [
+        "run",
+        "--script",
+        "/servers/huji-slurm/server.py"
+      ],
+      "env": {
+        "HUJI_LOGIN": "${HUJI_LOGIN}",
+        "HUJI_PASSWORD": "${HUJI_PASSWORD}",
+        "HUJI_WORK_DIR": "${HUJI_WORK_DIR}",
+        "HUJI_KNOWN_HOSTS_PATH": "/var/lib/mcpx-ssh/known_hosts",
+        "MCPX_LOG_DIR": "/var/log/mcpx"
+      },
+      "timeout": 180
+    }
+  }
+}
