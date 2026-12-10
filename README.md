@@ -42,7 +42,7 @@ MCPX is a self-hosted, HTTPS-protected Model Context Protocol (MCP) gateway runn
 | `gemini-sound` | Local `uv` stdio | Gemini text-to-speech WAV audio generation (`gemini_generate_sound` with optional Google Drive upload & public link, `gemini_sound_list_voices`; default model `gemini-3.8-flash-tts`) |
 | `mcpx-logs` | Local `uv` stdio | Gateway & server log inspection (`list_log_sources`, `get_logs`) |
 | `twitterapi` | Local `uv` stdio | X (Twitter) read-only data via TwitterAPI.io (`search_users`, `get_user`, `get_user_tweets`, `search_tweets`, `get_tweet_replies`, `get_tweet_thread`) |
-| `huji-slurm` | Local `uv` stdio | HUJI CS Slurm (`phoenix`) job submission & monitoring over persistent 2-hop SSH (`connect`, `connection_status`, `disconnect`, `submit_job`, `job_status`, `list_jobs`, `cancel_job`, `read_file`, `cluster_info`) |
+| `huji-slurm` | Local `uv` stdio | HUJI CS Slurm (`phoenix`) job submission & monitoring over persistent 2-hop SSH (`connect`, `connection_status`, `disconnect`, `set_job_env`, `submit_job`, `job_status`, `list_jobs`, `cancel_job`, `read_file`, `cluster_info`) |
 
 ---
 
@@ -102,9 +102,10 @@ Never commit secrets to git. All MCP gateway and server tokens live in `mcpx.mcp
 `huji-slurm` exposes the HUJI CS `phoenix` Slurm cluster over HTTPS at `https://<MCP_SUBDOMAIN>/huji-slurm/mcp` (and namespaced on `/mcp`). Because `bava.cs.huji.ac.il` requires a ~30s time-based OTP on SSH login, the server keeps one two-hop `asyncssh` connection (`bava.cs.huji.ac.il` → `phoenix-gw.cs.huji.ac.il`) in memory across tool calls and pins host keys on first contact in the `ssh-known-hosts` volume (`/var/lib/mcpx-ssh/known_hosts`):
 
 1. Ask the user for a fresh 6-digit OTP and call `connect(otp)`. Failed login attempts are never retried automatically.
-2. Submit and monitor jobs using `submit_job`, `job_status`, `list_jobs`, `cancel_job`, `read_file` (strictly confined inside `$HUJI_WORK_DIR`), and `cluster_info`.
-3. **Debugging:** check `connection_status` (`pinned_hosts`, `last_auth_details`, `last_command`, `last_error`), read `huji-slurm` / `mcpx-gateway` logs via `mcpx-logs`, or invoke tools from the CLI via `scripts/mcp-call.py` (passing `{"otp":"..."}` via `--stdin`).
-4. **Connection lifetime:** the SSH connection is lost on mcpx redeploy, a gateway restart of the `huji-slurm` process, or an idle drop by HUJI. Running cluster jobs are unaffected; recovery is one fresh OTP and `connect(otp)`.
+2. Optionally call `set_job_env(env)` right after `connect` to atomically store cluster-side secret environment variables in `$HOME/.config/huji-slurm/job.env` (`0700` dir, `0600` file, outside `$HUJI_WORK_DIR`, transmitted over SSH stdin so values never enter sbatch scripts, `ps`, or logs). `connection_status` and `submit_job` report `job_env` metadata (`names`, `count`, `set_at`, `set_in_current_connection`) without values, and the file persists across `disconnect`.
+3. Submit and monitor jobs using `submit_job`, `job_status`, `list_jobs`, `cancel_job`, `read_file` (strictly confined inside `$HUJI_WORK_DIR`), and `cluster_info`.
+4. **Debugging:** check `connection_status` (`pinned_hosts`, `last_auth_details`, `last_command`, `last_error`, `job_env`), read `huji-slurm` / `mcpx-gateway` logs via `mcpx-logs`, or invoke tools from the CLI via `scripts/mcp-call.py` (passing `{"otp":"..."}` or `{"env":...}` via `--stdin`).
+5. **Connection lifetime:** the SSH connection is lost on mcpx redeploy, a gateway restart of the `huji-slurm` process, or an idle drop by HUJI. Running cluster jobs and `$HOME/.config/huji-slurm/job.env` are unaffected; recovery is one fresh OTP and `connect(otp)`.
 
 ### 3. Deploy to GCP
 

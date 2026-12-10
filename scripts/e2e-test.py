@@ -811,7 +811,11 @@ def run_twitterapi_e2e(base_url: str, token: str) -> McpStreamableClient:
     return client
 
 
-def run_huji_slurm_e2e(base_url: str, token: str) -> McpStreamableClient:
+def run_huji_slurm_e2e(
+    base_url: str,
+    token: str,
+    logs_client: Optional[McpStreamableClient] = None,
+) -> McpStreamableClient:
     print("\n==> E2E test: huji-slurm (local uv HUJI Slurm SSH MCP, disconnected check)")
     client = McpStreamableClient(f"{base_url}/huji-slurm/mcp", token, timeout=45.0)
     init_ms = client.initialize()
@@ -821,6 +825,7 @@ def run_huji_slurm_e2e(base_url: str, token: str) -> McpStreamableClient:
         "connect",
         "connection_status",
         "disconnect",
+        "set_job_env",
         "submit_job",
         "job_status",
         "list_jobs",
@@ -836,6 +841,14 @@ def run_huji_slurm_e2e(base_url: str, token: str) -> McpStreamableClient:
     assert status_data.get("status") == "down" and status_data.get("connected") is False, (
         f"Expected huji-slurm connection_status down before connect, got: {status_data}"
     )
+    job_env = status_data.get("job_env")
+    assert isinstance(job_env, dict), f"Expected job_env object in connection_status: {status_data}"
+    assert isinstance(job_env.get("names"), list) and isinstance(job_env.get("count"), int), (
+        f"Unexpected job_env shape in connection_status: {job_env}"
+    )
+    assert "set_at" in job_env and job_env.get("set_in_current_connection") is False, (
+        f"Expected set_at key and set_in_current_connection=False when down: {job_env}"
+    )
 
     jobs_res, lj_ms = client.call_tool("list_jobs", {})
     assert jobs_res.get("isError") is True, (
@@ -846,9 +859,28 @@ def run_huji_slurm_e2e(base_url: str, token: str) -> McpStreamableClient:
         f"Unexpected disconnected error message from list_jobs: {err_text!r}"
     )
 
+    canary = f"e2e-canary-{secrets.token_hex(8)}"
+    env_res, env_ms = client.call_tool("set_job_env", {"env": {"E2E_CANARY_KEY": canary}})
+    assert env_res.get("isError") is True, (
+        f"Expected set_job_env while disconnected to return isError=True, got: {env_res}"
+    )
+    env_err_text = " ".join(str(c.get("text", "")) for c in env_res.get("content", []))
+    assert "not connected: ask the user for a new OTP and call connect" in env_err_text, (
+        f"Unexpected disconnected error message from set_job_env: {env_err_text!r}"
+    )
+    assert canary not in env_err_text, "Canary secret leaked in set_job_env disconnected error!"
+
+    if logs_client is not None:
+        for log_source in ("huji-slurm", "mcpx-gateway"):
+            log_res, _ = logs_client.call_tool("get_logs", {"source": log_source, "lines": 100})
+            assert not log_res.get("isError"), f"get_logs({log_source}) failed: {log_res}"
+            log_text = " ".join(str(c.get("text", "")) for c in log_res.get("content", []))
+            assert canary not in log_text, f"Canary secret leaked in {log_source} logs!"
+
     print(
         f"    PASS  huji-slurm initialize={init_ms:.1f}ms tools/list={list_ms:.1f}ms "
-        f"connection_status={st_ms:.1f}ms(down) list_jobs_guard={lj_ms:.1f}ms tools={tool_names}"
+        f"connection_status={st_ms:.1f}ms(down) list_jobs_guard={lj_ms:.1f}ms "
+        f"set_job_env_guard={env_ms:.1f}ms tools={tool_names}"
     )
     return client
 
@@ -894,6 +926,7 @@ def run_unified_e2e(base_url: str, token: str, active_servers: list[str]) -> Mcp
             "huji-slurm__connect",
             "huji-slurm__connection_status",
             "huji-slurm__disconnect",
+            "huji-slurm__set_job_env",
             "huji-slurm__submit_job",
             "huji-slurm__job_status",
             "huji-slurm__list_jobs",
@@ -1213,7 +1246,7 @@ def main() -> int:
         elif server == "twitterapi":
             run_twitterapi_e2e(base_url, args.token)
         elif server == "huji-slurm":
-            run_huji_slurm_e2e(base_url, args.token)
+            run_huji_slurm_e2e(base_url, args.token, logs_client=logs_client)
         else:
             run_generic_server_e2e(base_url, args.token, server)
 

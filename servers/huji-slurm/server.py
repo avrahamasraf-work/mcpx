@@ -44,6 +44,8 @@ DEFAULT_JUMP_HOST = "bava.cs.huji.ac.il"
 DEFAULT_TARGET_HOST = "phoenix-gw.cs.huji.ac.il"
 SSH_PORT = 22
 DEFAULT_KNOWN_HOSTS_PATH = "/var/lib/mcpx-ssh/known_hosts"
+JOB_ENV_REL_DIR = ".config/huji-slurm"
+JOB_ENV_REL_PATH = f"{JOB_ENV_REL_DIR}/job.env"
 
 CONNECT_TIMEOUT_SECONDS = 25.0
 COMMAND_TIMEOUT_SECONDS = 60.0
@@ -51,20 +53,71 @@ KEEPALIVE_INTERVAL_SECONDS = 30
 KEEPALIVE_COUNT_MAX = 3
 MAX_READ_BYTES = 1024 * 1024
 MAX_SCRIPT_BYTES = 256 * 1024
+# ponytail: cap job.env at 64 KiB to protect the small $HOME quota; raise if larger env sets are needed.
+MAX_JOB_ENV_BYTES = 64 * 1024
 LOG_MAX_BYTES = 5 * 1024 * 1024
 LOG_BACKUP_COUNT = 3
 
 NOT_CONNECTED_MESSAGE = "not connected: ask the user for a new OTP and call connect"
 
 JOB_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+JOB_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 SACCT_JOB_ID_RE = re.compile(r"^[0-9]+(?:_[0-9]+)?(?:\.[A-Za-z0-9_+]+)?$")
 SCANCEL_JOB_ID_RE = re.compile(r"^[0-9]+(?:_[0-9]+)?$")
+POSIX_SHELL_NAMES = frozenset({"sh", "bash", "dash", "zsh", "ksh", "ash"})
 
 # Non-login `bash -s` skips tcsh login scripts on phoenix-gw; expose the phoenix Slurm tools directly.
 REMOTE_ENV_BOOTSTRAP = (
     'export PATH="/vol/slurm/phoenix/bindir/bin:/usr/local/bin:$PATH"\n'
     'export SLURM_CONF="${SLURM_CONF:-/vol/slurm/phoenix/slurm.conf}"'
 )
+
+JOB_ENV_LOADER_SNIPPET = (
+    "# mcpx: load job env if present\n"
+    f'if [ -n "${{HOME:-}}" ] && [ -r "${{HOME}}/{JOB_ENV_REL_PATH}" ]; then\n'
+    '  case "$-" in *x*) _mcpx_restore_x=1; { set +x; } 2>/dev/null ;; *) _mcpx_restore_x=0 ;; esac\n'
+    '  case "$-" in *v*) _mcpx_restore_v=1; set +v ;; *) _mcpx_restore_v=0 ;; esac\n'
+    f'  . "${{HOME}}/{JOB_ENV_REL_PATH}"\n'
+    '  if [ "$_mcpx_restore_v" = 1 ]; then set -v; fi\n'
+    '  if [ "$_mcpx_restore_x" = 1 ]; then set -x; fi\n'
+    "  unset _mcpx_restore_x _mcpx_restore_v\n"
+    "fi\n"
+)
+
+# Static single-quoted command safe under tcsh and bash; secret payload travels only via SSH stdin.
+_WRITE_JOB_ENV_CMD = (
+    "bash -c '"
+    'umask 077 && '
+    '[ -n "${HOME:-}" ] && '
+    f'd="$HOME/{JOB_ENV_REL_DIR}" && '
+    'mkdir -p -- "$d" && '
+    'chmod 700 -- "$d" && '
+    't="$(mktemp "$d/.job-env.XXXXXX")" && '
+    f'if cat > "$t" && chmod 600 -- "$t" && mv -f -- "$t" "$HOME/{JOB_ENV_REL_PATH}"; then '
+    ':; '
+    'else '
+    'rc=$?; rm -f -- "$t"; exit "$rc"; '
+    'fi'
+    "'"
+)
+
+_PROBE_JOB_ENV_SCRIPT = f"""
+set -euo pipefail
+ENV_FILE="$HOME/{JOB_ENV_REL_PATH}"
+if [ -f "$ENV_FILE" ]; then
+  printf 'PRESENT\\n'
+  META="$(awk 'NR<=5 && sub(/^# set_at=/, "") {{ print; exit }}' < "$ENV_FILE" 2>/dev/null || true)"
+  if [ -n "$META" ]; then
+    printf 'SET_AT:%s\\n' "$META"
+  else
+    MTIME="$(stat -c '%Y' -- "$ENV_FILE" 2>/dev/null || true)"
+    printf 'MTIME:%s\\n' "$MTIME"
+  fi
+  sed -n 's/^export \\([A-Za-z_][A-Za-z0-9_]*\\)=.*/\\1/p' < "$ENV_FILE" | LC_ALL=C sort -u
+else
+  printf 'ABSENT\\n'
+fi
+"""
 
 
 def _configure_logging() -> logging.Logger:
@@ -113,6 +166,27 @@ def _target_host() -> str:
     return (os.environ.get("HUJI_TARGET_HOST") or "").strip() or DEFAULT_TARGET_HOST
 
 
+def _parse_port_env(env_name: str, default: int) -> int:
+    raw = (os.environ.get(env_name) or "").strip()
+    if not raw:
+        return default
+    try:
+        port = int(raw)
+    except ValueError as exc:
+        raise ToolError(f"{env_name} must be an integer port.") from exc
+    if port < 1 or port > 65535:
+        raise ToolError(f"{env_name} must be between 1 and 65535.")
+    return port
+
+
+def _jump_port() -> int:
+    return _parse_port_env("HUJI_JUMP_PORT", SSH_PORT)
+
+
+def _target_port() -> int:
+    return _parse_port_env("HUJI_TARGET_PORT", SSH_PORT)
+
+
 def _get_login() -> str:
     return (os.environ.get("HUJI_LOGIN") or "").strip()
 
@@ -138,6 +212,70 @@ def _require_work_dir() -> str:
 def _known_hosts_path() -> Path:
     raw = (os.environ.get("HUJI_KNOWN_HOSTS_PATH") or "").strip()
     return Path(raw or DEFAULT_KNOWN_HOSTS_PATH)
+
+
+def _posix_single_quote(value: str) -> str:
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
+def _is_posix_shell_shebang(first_line: str) -> bool:
+    stripped = first_line.strip()
+    if not stripped.startswith("#!"):
+        return False
+    rest = stripped[2:].strip()
+    if not rest:
+        return False
+    try:
+        tokens = shlex.split(rest)
+    except ValueError:
+        tokens = rest.split()
+    if not tokens:
+        return False
+    prog = Path(tokens[0]).name
+    if prog == "env":
+        idx = 1
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok in ("-S", "--split-string"):
+                idx += 1
+                continue
+            if tok.startswith("-") or ("=" in tok and not tok.startswith("/")):
+                idx += 1
+                continue
+            prog = Path(tok).name
+            break
+        else:
+            return False
+    return prog in POSIX_SHELL_NAMES
+
+
+def _inject_job_env_loader(script: str, *, has_job_env: bool) -> str:
+    lines = script.splitlines(keepends=True)
+    if not lines:
+        return script
+
+    first_line = lines[0]
+    if not _is_posix_shell_shebang(first_line):
+        if first_line.lstrip().startswith("#!") and has_job_env:
+            raise ToolError(
+                "Job environment variables are set, but script uses a non-POSIX-shell shebang; "
+                "use #!/bin/bash or #!/bin/sh."
+            )
+        return script
+
+    insert_idx = 1
+    while insert_idx < len(lines):
+        stripped = lines[insert_idx].strip()
+        if not stripped or stripped.startswith("#"):
+            insert_idx += 1
+            continue
+        break
+
+    prefix = "".join(lines[:insert_idx])
+    if prefix and not prefix.endswith("\n"):
+        prefix += "\n"
+    suffix = "".join(lines[insert_idx:])
+    return f"{prefix}{JOB_ENV_LOADER_SNIPPET}{suffix}"
 
 
 def _scrub_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
@@ -326,6 +464,10 @@ class HujiClusterSession:
         self._last_command: dict[str, Any] | None = None
         self._generation: int = 0
         self._connecting: bool = False
+        # Metadata only — values are never retained in memory after writing to the cluster.
+        self._job_env_names: list[str] = []
+        self._job_env_set_at: str | None = None
+        self._job_env_set_generation: int | None = None
 
     @property
     def is_connected(self) -> bool:
@@ -335,6 +477,27 @@ class HujiClusterSession:
             and not self._bava_conn.is_closed()
             and not self._phoenix_conn.is_closed()
         )
+
+    @property
+    def job_env_names(self) -> list[str]:
+        return list(self._job_env_names)
+
+    def job_env_status(self) -> dict[str, Any]:
+        return {
+            "names": list(self._job_env_names),
+            "count": len(self._job_env_names),
+            "set_at": self._job_env_set_at,
+            "set_in_current_connection": bool(
+                self.is_connected
+                and self._job_env_set_generation is not None
+                and self._job_env_set_generation == self._generation
+            ),
+        }
+
+    def record_job_env(self, names: Sequence[str], set_at_iso: str) -> None:
+        self._job_env_names = list(names)
+        self._job_env_set_at = set_at_iso
+        self._job_env_set_generation = self._generation
 
     def _on_connection_lost(self, gen: int, stage: str, exc: Exception | None) -> None:
         if gen != self._generation or self._connected_since is None:
@@ -379,6 +542,50 @@ class HujiClusterSession:
             return default_stage
         return "tcp"
 
+    async def _probe_job_env(self) -> None:
+        try:
+            proc = await self.run_bash(
+                _PROBE_JOB_ENV_SCRIPT,
+                label="probe_job_env",
+                timeout=COMMAND_TIMEOUT_SECONDS,
+                record_last_command=False,
+            )
+        except Exception as exc:
+            logger.warning("Failed probing remote job env on connect: %s", _scrub_secrets(str(exc)))
+            return
+
+        if proc.returncode != 0:
+            logger.warning("Remote job env probe returned exit_code=%s", proc.returncode)
+            return
+
+        lines = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+        if not lines or lines[0] == "ABSENT":
+            self._job_env_names = []
+            self._job_env_set_at = None
+            self._job_env_set_generation = None
+            return
+        if lines[0] != "PRESENT":
+            logger.warning("Unexpected job env probe output header: %r", lines[0])
+            return
+
+        set_at: str | None = None
+        names: list[str] = []
+        for line in lines[1:]:
+            if line.startswith("SET_AT:"):
+                raw_ts = line[len("SET_AT:") :].strip()
+                if raw_ts:
+                    set_at = raw_ts
+            elif line.startswith("MTIME:"):
+                raw_epoch = line[len("MTIME:") :].strip()
+                if raw_epoch.isdigit():
+                    set_at = datetime.fromtimestamp(int(raw_epoch), tz=timezone.utc).isoformat()
+            elif "\n" not in line and "\r" not in line and JOB_ENV_NAME_RE.fullmatch(line):
+                names.append(line)
+
+        self._job_env_names = names
+        self._job_env_set_at = set_at
+        self._job_env_set_generation = None
+
     async def connect(self, otp: str) -> dict[str, Any]:
         if self.is_connected:
             return {
@@ -414,7 +621,9 @@ class HujiClusterSession:
             }
 
         jump_host = _jump_host()
+        jump_port = _jump_port()
         target_host = _target_host()
+        target_port = _target_port()
         kh_path = _known_hosts_path()
 
         self._connecting = True
@@ -425,7 +634,7 @@ class HujiClusterSession:
         phoenix_conn: asyncssh.SSHClientConnection | None = None
 
         try:
-            bava_kh, bava_pinned = _load_known_hosts(kh_path, jump_host, SSH_PORT)
+            bava_kh, bava_pinned = _load_known_hosts(kh_path, jump_host, jump_port)
             bava_client = _SingleAttemptSSHClient(
                 stage="otp",
                 secret=clean_otp,
@@ -438,7 +647,7 @@ class HujiClusterSession:
             try:
                 bava_conn = await asyncssh.connect(
                     jump_host,
-                    port=SSH_PORT,
+                    port=jump_port,
                     username=login,
                     password=None,
                     client_keys=[],
@@ -484,7 +693,7 @@ class HujiClusterSession:
                 bava_client.host_key_fingerprint = bava_key.get_fingerprint("sha256")
             bava_summary = bava_client.summary()
 
-            phoenix_kh, phoenix_pinned = _load_known_hosts(kh_path, target_host, SSH_PORT)
+            phoenix_kh, phoenix_pinned = _load_known_hosts(kh_path, target_host, target_port)
             phoenix_client = _SingleAttemptSSHClient(
                 stage="password",
                 secret=password,
@@ -497,7 +706,7 @@ class HujiClusterSession:
             try:
                 phoenix_conn = await asyncssh.connect(
                     target_host,
-                    port=SSH_PORT,
+                    port=target_port,
                     tunnel=bava_conn,
                     username=login,
                     password=None,
@@ -561,6 +770,7 @@ class HujiClusterSession:
                 "bava": bava_summary,
                 "phoenix_gw": phoenix_summary,
             }
+            await self._probe_job_env()
 
             logger.info(
                 "Connected to %s via %s as %s (bava=%s, phoenix=%s)",
@@ -635,26 +845,39 @@ class HujiClusterSession:
             "pinned_hosts": _list_pinned_hosts(kh_path),
             "last_auth_details": self._last_auth_details,
             "last_command": self._last_command,
+            "job_env": self.job_env_status(),
         }
 
-    async def run_bash(
+    async def _run_remote(
         self,
-        script: str,
+        command: str,
+        stdin_data: str | bytes,
         *,
         label: str = "command",
         timeout: float = COMMAND_TIMEOUT_SECONDS,
         binary: bool = False,
+        extra_secrets: Iterable[str] = (),
+        record_last_command: bool = True,
     ) -> asyncssh.SSHCompletedProcess[Any]:
         if not self.is_connected or self._phoenix_conn is None:
             raise ToolError(NOT_CONNECTED_MESSAGE)
 
-        payload = REMOTE_ENV_BOOTSTRAP + "\n" + script
-        stdin_data: str | bytes = payload.encode("utf-8") if binary else payload
         started = time.perf_counter()
+
+        def _record_failure() -> float:
+            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 1)
+            if record_last_command:
+                self._last_command = {
+                    "label": label,
+                    "exit_code": None,
+                    "elapsed_ms": elapsed_ms,
+                    "at": datetime.now(timezone.utc).isoformat(),
+                }
+            return elapsed_ms
 
         try:
             proc = await self._phoenix_conn.run(
-                "bash -s",
+                command,
                 input=stdin_data,
                 check=False,
                 timeout=timeout,
@@ -662,50 +885,33 @@ class HujiClusterSession:
                 errors=None if binary else "replace",
             )
         except (asyncssh.ConnectionLost, asyncssh.DisconnectError, asyncssh.ChannelOpenError) as exc:
-            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 1)
-            self._last_command = {
-                "label": label,
-                "exit_code": None,
-                "elapsed_ms": elapsed_ms,
-                "at": datetime.now(timezone.utc).isoformat(),
-            }
+            _record_failure()
             self._on_connection_lost(self._generation, "command", exc)
-            raise ToolError(NOT_CONNECTED_MESSAGE) from exc
-        except (asyncio.TimeoutError, asyncssh.TimeoutError) as exc:
-            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 1)
-            self._last_command = {
-                "label": label,
-                "exit_code": None,
-                "elapsed_ms": elapsed_ms,
-                "at": datetime.now(timezone.utc).isoformat(),
-            }
+            raise ToolError(NOT_CONNECTED_MESSAGE) from None
+        except (asyncio.TimeoutError, asyncssh.TimeoutError):
+            _record_failure()
             logger.warning("Remote %s timed out after %.0fs", label, timeout)
-            raise ToolError(f"Remote command timed out after {timeout:.0f}s.") from exc
+            raise ToolError(f"Remote command timed out after {timeout:.0f}s.") from None
         except asyncssh.Error as exc:
-            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 1)
-            self._last_command = {
-                "label": label,
-                "exit_code": None,
-                "elapsed_ms": elapsed_ms,
-                "at": datetime.now(timezone.utc).isoformat(),
-            }
-            err_text = _scrub_secrets(str(exc))
+            _record_failure()
+            err_text = _scrub_secrets(str(exc), extra_secrets)
             logger.warning("Remote %s SSH error: %s", label, err_text)
-            raise ToolError(f"SSH error: {err_text}") from exc
+            raise ToolError(f"SSH error: {err_text}") from None
 
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 1)
-        self._last_command = {
-            "label": label,
-            "exit_code": proc.returncode,
-            "elapsed_ms": elapsed_ms,
-            "at": datetime.now(timezone.utc).isoformat(),
-        }
+        if record_last_command:
+            self._last_command = {
+                "label": label,
+                "exit_code": proc.returncode,
+                "elapsed_ms": elapsed_ms,
+                "at": datetime.now(timezone.utc).isoformat(),
+            }
         if proc.returncode == 0:
             logger.info("Remote %s exit_code=%s elapsed_ms=%.1f", label, proc.returncode, elapsed_ms)
         else:
             raw_err = proc.stderr or (b"" if binary else "")
             err_str = raw_err.decode("utf-8", errors="replace") if isinstance(raw_err, bytes) else raw_err
-            snippet = _scrub_secrets(" ".join(err_str.split()))[:200]
+            snippet = _scrub_secrets(" ".join(err_str.split()), extra_secrets)[:200]
             logger.warning(
                 "Remote %s exit_code=%s elapsed_ms=%.1f stderr=%s",
                 label,
@@ -714,6 +920,45 @@ class HujiClusterSession:
                 snippet or "<empty>",
             )
         return proc
+
+    async def run_bash(
+        self,
+        script: str,
+        *,
+        label: str = "command",
+        timeout: float = COMMAND_TIMEOUT_SECONDS,
+        binary: bool = False,
+        record_last_command: bool = True,
+    ) -> asyncssh.SSHCompletedProcess[Any]:
+        payload = REMOTE_ENV_BOOTSTRAP + "\n" + script
+        stdin_data: str | bytes = payload.encode("utf-8") if binary else payload
+        return await self._run_remote(
+            "bash -s",
+            stdin_data,
+            label=label,
+            timeout=timeout,
+            binary=binary,
+            record_last_command=record_last_command,
+        )
+
+    async def run_command_with_stdin(
+        self,
+        command: str,
+        stdin_data: str,
+        *,
+        label: str = "command",
+        timeout: float = COMMAND_TIMEOUT_SECONDS,
+        extra_secrets: Iterable[str] = (),
+    ) -> asyncssh.SSHCompletedProcess[str]:
+        return await self._run_remote(
+            command,
+            stdin_data,
+            label=label,
+            timeout=timeout,
+            binary=False,
+            extra_secrets=extra_secrets,
+            record_last_command=True,
+        )
 
 
 _session = HujiClusterSession()
@@ -841,7 +1086,10 @@ async def connect(otp: str) -> dict[str, Any]:
 
 @mcp.tool()
 async def connection_status() -> dict[str, Any]:
-    """Check whether the HUJI Slurm SSH connection is up or down, since when, and last error."""
+    """Check whether the HUJI Slurm SSH connection is up or down, since when, last error, and job_env metadata.
+
+    Never returns job environment variable values.
+    """
     return _session.status()
 
 
@@ -852,8 +1100,107 @@ async def disconnect() -> dict[str, Any]:
 
 
 @mcp.tool()
+async def set_job_env(env: dict[str, str]) -> dict[str, Any]:
+    """Replace the cluster-side environment variables loaded by submitted Slurm jobs.
+
+    Requires an open SSH connection. Atomically replaces the entire variable set in
+    `$HOME/.config/huji-slurm/job.env` (dir mode `0700`, file mode `0600`) via SSH stdin
+    so values never appear on command lines, in `$HUJI_WORK_DIR`, or in MCPX logs.
+    Pass an empty dict (`{}`) to clear all variables. Variables remain on the cluster
+    after `disconnect`.
+
+    Args:
+        env: Mapping of shell variable names (`^[A-Za-z_][A-Za-z0-9_]*$`) to single-line
+            values without newlines or NUL bytes.
+
+    Returns:
+        Metadata only: `names` (sorted list), `count`, `set_at` (UTC ISO-8601), and
+        `set_in_current_connection`. Never returns values.
+    """
+    if not _session.is_connected:
+        raise ToolError(NOT_CONNECTED_MESSAGE)
+
+    if not isinstance(env, dict):
+        raise ToolError("env must be a dictionary of {name: value} strings.")
+
+    secret_values = [val for val in env.values() if isinstance(val, str) and val]
+    try:
+        for name, value in env.items():
+            if (
+                not isinstance(name, str)
+                or "\n" in name
+                or "\r" in name
+                or "\x00" in name
+                or not JOB_ENV_NAME_RE.fullmatch(name)
+            ):
+                logger.warning("Rejected invalid job env variable name: %r", name)
+                raise ToolError(
+                    f"Invalid job environment variable name {name!r}: must match ^[A-Za-z_][A-Za-z0-9_]*$."
+                )
+            if not isinstance(value, str):
+                logger.warning("Rejected non-string job env value for variable %s", name)
+                raise ToolError(f"Invalid value for job environment variable {name!r}: expected string.")
+            if "\n" in value or "\r" in value or "\x00" in value:
+                logger.warning("Rejected invalid characters in job env variable %s", name)
+                raise ToolError(
+                    f"Invalid value for job environment variable {name!r}: "
+                    "newlines and NUL bytes are not allowed."
+                )
+
+        names = sorted(env.keys())
+        set_at_iso = datetime.now(timezone.utc).isoformat()
+        lines = [
+            "# Managed by mcpx huji-slurm set_job_env",
+            f"# set_at={set_at_iso}",
+        ]
+        for name in names:
+            lines.append(f"export {name}={_posix_single_quote(env[name])}")
+        lines.append(":")
+        file_content = "\n".join(lines) + "\n"
+
+        encoded_bytes = file_content.encode("utf-8")
+        if len(encoded_bytes) > MAX_JOB_ENV_BYTES:
+            logger.warning(
+                "Rejected job env update exceeding size limit (%d > %d bytes, count=%d)",
+                len(encoded_bytes),
+                MAX_JOB_ENV_BYTES,
+                len(names),
+            )
+            raise ToolError(f"Job environment exceeds maximum size of {MAX_JOB_ENV_BYTES} bytes.")
+
+        proc = await _session.run_command_with_stdin(
+            _WRITE_JOB_ENV_CMD,
+            file_content,
+            label="set_job_env",
+            timeout=COMMAND_TIMEOUT_SECONDS,
+            extra_secrets=secret_values,
+        )
+        if proc.returncode != 0:
+            stderr = _scrub_secrets((proc.stderr or "").strip(), secret_values)
+            stdout = _scrub_secrets((proc.stdout or "").strip(), secret_values)
+            detail = stderr or stdout or f"exit status {proc.returncode}"
+            raise ToolError(f"Failed writing job environment: {detail}")
+    except ToolError:
+        raise
+    except Exception as exc:
+        err_text = _scrub_secrets(str(exc) or exc.__class__.__name__, secret_values)
+        logger.warning("set_job_env failed: %s", err_text)
+        raise ToolError(f"Failed writing job environment: {err_text}") from None
+
+    _session.record_job_env(names, set_at_iso)
+    masked = ", ".join(f"{name}=[REDACTED]" for name in names) if names else "(cleared)"
+    logger.info("Tool set_job_env updated job env (count=%d): %s", len(names), masked)
+    return _session.job_env_status()
+
+
+@mcp.tool()
 async def submit_job(script: str, name: str) -> dict[str, Any]:
     """Write an sbatch script under $HUJI_WORK_DIR/jobs/ and submit it with `sbatch --parsable`.
+
+    For POSIX shell scripts (`#!/bin/bash`, `#!/bin/sh`, etc.), automatically inserts a
+    guarded loader after leading `#SBATCH` directives and comments to source
+    `$HOME/.config/huji-slurm/job.env` at job start without placing secret values into the
+    script file. Includes `job_env` metadata in the returned payload.
 
     Args:
         script: Full sbatch bash script contents (starting with `#!/bin/bash`).
@@ -879,9 +1226,13 @@ async def submit_job(script: str, name: str) -> dict[str, Any]:
     if len(raw_bytes) > MAX_SCRIPT_BYTES:
         raise ToolError(f"script exceeds maximum size of {MAX_SCRIPT_BYTES} bytes.")
 
+    effective_script = _inject_job_env_loader(
+        normalized,
+        has_job_env=bool(_session.job_env_names),
+    )
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")[:-3]
     script_path = f"{work_dir}/jobs/{clean_name}-{stamp}.sbatch"
-    b64_script = base64.b64encode(raw_bytes).decode("ascii")
+    b64_script = base64.b64encode(effective_script.encode("utf-8")).decode("ascii")
 
     remote_script = f"""
 set -euo pipefail
@@ -913,6 +1264,7 @@ sbatch --parsable -- "$SCRIPT_PATH"
         "name": clean_name,
         "script_path": script_path,
         "raw_output": stdout,
+        "job_env": _session.job_env_status(),
     }
     if cluster.strip():
         result["cluster"] = cluster.strip()
