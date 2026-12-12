@@ -19,10 +19,19 @@ VM_NAME="${VM_NAME:-mcpx-gateway}"
 MCP_SUBDOMAIN="${MCP_SUBDOMAIN:-${DOMAIN:-}}"
 : "${MCP_SUBDOMAIN:?Set MCP_SUBDOMAIN or DOMAIN (e.g. mcpx.duckdns.org)}"
 MCP_BEARER_TOKEN="${MCP_BEARER_TOKEN:-}"
+MCP_OAUTH_PASSWORD="${MCP_OAUTH_PASSWORD:-}"
+MCP_OAUTH_CLIENT_ID="${MCP_OAUTH_CLIENT_ID:-}"
+MCP_OAUTH_CLIENT_SECRET="${MCP_OAUTH_CLIENT_SECRET:-}"
 CONFIG_FILE="${CONFIG_FILE:-}"
 MCPS_ENV_FILE="${MCPS_ENV_FILE:-}"
 SKIP_DNS_CHECK="${SKIP_DNS_CHECK:-0}"
 USE_IAP_SSH="${USE_IAP_SSH:-0}"
+
+read_env_from_file() {
+  local key="$1"
+  local file="$2"
+  grep -E "^(export[[:space:]]+)?${key}=" "${file}" | tail -n 1 | sed -E "s/^(export[[:space:]]+)?${key}=//; s/\r$//; s/^[\"']//; s/[\"']$//" || true
+}
 
 if [ -n "${CONFIG_FILE}" ]; then
   if [ ! -f "${CONFIG_FILE}" ]; then
@@ -38,11 +47,25 @@ if [ -n "${MCPS_ENV_FILE}" ]; then
     exit 1
   fi
   if [ -z "${MCP_BEARER_TOKEN}" ]; then
-    MCP_BEARER_TOKEN="$(grep -E '^(export[[:space:]]+)?MCP_BEARER_TOKEN=' "${MCPS_ENV_FILE}" | tail -n 1 | sed -E 's/^(export[[:space:]]+)?MCP_BEARER_TOKEN=//; s/\r$//; s/^["'\'']//; s/["'\'']$//' || true)"
+    MCP_BEARER_TOKEN="$(read_env_from_file MCP_BEARER_TOKEN "${MCPS_ENV_FILE}")"
+  fi
+  if [ -z "${MCP_OAUTH_PASSWORD}" ]; then
+    MCP_OAUTH_PASSWORD="$(read_env_from_file MCP_OAUTH_PASSWORD "${MCPS_ENV_FILE}")"
+  fi
+  if [ -z "${MCP_OAUTH_CLIENT_ID}" ]; then
+    MCP_OAUTH_CLIENT_ID="$(read_env_from_file MCP_OAUTH_CLIENT_ID "${MCPS_ENV_FILE}")"
+  fi
+  if [ -z "${MCP_OAUTH_CLIENT_SECRET}" ]; then
+    MCP_OAUTH_CLIENT_SECRET="$(read_env_from_file MCP_OAUTH_CLIENT_SECRET "${MCPS_ENV_FILE}")"
   fi
 fi
 
 : "${MCP_BEARER_TOKEN:?Set MCP_BEARER_TOKEN (or provide it inside MCPS_ENV_FILE)}"
+: "${MCP_OAUTH_PASSWORD:?Set MCP_OAUTH_PASSWORD (or provide it inside MCPS_ENV_FILE)}"
+if [ "${MCP_OAUTH_PASSWORD}" = "${MCP_BEARER_TOKEN}" ]; then
+  echo "ERROR: MCP_OAUTH_PASSWORD must be distinct from MCP_BEARER_TOKEN." >&2
+  exit 1
+fi
 
 SSH_IAP_ARGS=()
 if [ "${USE_IAP_SSH}" = "1" ]; then
@@ -115,8 +138,8 @@ sudo systemctl enable --now docker
 sudo usermod -aG docker "$USER" || true
 
 mkdir -p "$HOME/mcp-server"
-rm -rf "$HOME/mcp-server/servers.new" "$HOME/mcp-server/oauth.new" "$HOME/mcp-server/gateway.new"
-mkdir -p "$HOME/mcp-server/servers.new" "$HOME/mcp-server/oauth.new" "$HOME/mcp-server/gateway.new"
+rm -rf "$HOME/mcp-server/servers.new" "$HOME/mcp-server/skills.new" "$HOME/mcp-server/oauth.new" "$HOME/mcp-server/gateway.new"
+mkdir -p "$HOME/mcp-server/servers.new" "$HOME/mcp-server/skills.new" "$HOME/mcp-server/oauth.new" "$HOME/mcp-server/gateway.new"
 REMOTE_BOOTSTRAP
 
 echo "==> Preparing temporary .env and effective config locally (chmod 600)..."
@@ -134,6 +157,7 @@ chmod 600 "${TMP_ENV}"
   printf 'MCP_SUBDOMAIN=%s\n' "${MCP_SUBDOMAIN}"
   if [ -n "${MCPS_ENV_FILE}" ]; then
     has_bearer_token=0
+    has_oauth_password=0
     while IFS= read -r raw_line || [ -n "${raw_line}" ]; do
       line="${raw_line%$'\r'}"
       case "${line}" in
@@ -151,15 +175,22 @@ chmod 600 "${TMP_ENV}"
         if [ "${key}" = "MCP_BEARER_TOKEN" ]; then
           has_bearer_token=1
         fi
+        if [ "${key}" = "MCP_OAUTH_PASSWORD" ]; then
+          has_oauth_password=1
+        fi
         printf '%s\n' "${line}"
       fi
     done < "${MCPS_ENV_FILE}"
     if [ "${has_bearer_token}" -eq 0 ]; then
       printf 'MCP_BEARER_TOKEN=%s\n' "${MCP_BEARER_TOKEN}"
     fi
+    if [ "${has_oauth_password}" -eq 0 ]; then
+      printf 'MCP_OAUTH_PASSWORD=%s\n' "${MCP_OAUTH_PASSWORD}"
+    fi
   else
-    echo "WARNING: MCPS_ENV_FILE is not set; only MCP_SUBDOMAIN and MCP_BEARER_TOKEN will be written to .env." >&2
+    echo "WARNING: MCPS_ENV_FILE is not set; only MCP_SUBDOMAIN, MCP_BEARER_TOKEN, and MCP_OAUTH_PASSWORD will be written to .env." >&2
     printf 'MCP_BEARER_TOKEN=%s\n' "${MCP_BEARER_TOKEN}"
+    printf 'MCP_OAUTH_PASSWORD=%s\n' "${MCP_OAUTH_PASSWORD}"
   fi
 } > "${TMP_ENV}"
 
@@ -202,6 +233,21 @@ if [ -d "${REPO_ROOT}/servers" ]; then
   fi
 fi
 
+if [ -d "${REPO_ROOT}/skills" ]; then
+  SKILL_ENTRIES=()
+  for entry in "${REPO_ROOT}/skills"/*; do
+    if [ -e "${entry}" ]; then
+      SKILL_ENTRIES+=("${entry}")
+    fi
+  done
+  if [ "${#SKILL_ENTRIES[@]}" -gt 0 ]; then
+    scp_vm \
+      --recurse \
+      "${SKILL_ENTRIES[@]}" \
+      "${VM_NAME}:~/mcp-server/skills.new/"
+  fi
+fi
+
 if [ -d "${REPO_ROOT}/infra/oauth" ]; then
   OAUTH_ENTRIES=()
   for entry in "${REPO_ROOT}/infra/oauth"/*; do
@@ -239,7 +285,7 @@ scp_vm \
   "${GATEWAY_ENTRIES[@]}" \
   "${VM_NAME}:~/mcp-server/gateway.new/"
 
-echo "==> Locking permissions, syncing gateway/, servers/, and oauth/, building mcpx-gateway, and starting Docker Compose stack..."
+echo "==> Locking permissions, syncing gateway/, servers/, skills/, and oauth/, building mcpx-gateway, and starting Docker Compose stack..."
 ssh_vm 'bash -s' <<'REMOTE_START'
 set -euo pipefail
 cd "$HOME/mcp-server"
@@ -248,8 +294,9 @@ chmod 644 docker-compose.yml Caddyfile config.json
 
 find "$HOME/mcp-server/gateway.new" \( -type d -name '__pycache__' -o -type f -name '*.pyc' \) -exec rm -rf {} +
 
-rm -rf "$HOME/mcp-server/servers" "$HOME/mcp-server/oauth" "$HOME/mcp-server/gateway"
+rm -rf "$HOME/mcp-server/servers" "$HOME/mcp-server/skills" "$HOME/mcp-server/oauth" "$HOME/mcp-server/gateway"
 mv "$HOME/mcp-server/servers.new" "$HOME/mcp-server/servers"
+mv "$HOME/mcp-server/skills.new" "$HOME/mcp-server/skills"
 mv "$HOME/mcp-server/oauth.new" "$HOME/mcp-server/oauth"
 mv "$HOME/mcp-server/gateway.new" "$HOME/mcp-server/gateway"
 
@@ -257,7 +304,7 @@ sudo docker compose pull caddy mcpx-oauth </dev/null
 sudo docker compose build mcpx-gateway </dev/null
 sudo docker compose run -T --rm --no-deps mcpx-gateway --config /config/config.json --check-config </dev/null
 sudo docker compose up -d --remove-orphans </dev/null
-sudo docker compose restart mcpx-gateway </dev/null
+sudo docker compose restart mcpx-gateway mcpx-oauth </dev/null
 for caddy_try in 1 2 3 4 5; do
   if sudo docker compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile </dev/null; then
     break
@@ -328,6 +375,17 @@ if [ -n "${E2E_EXTRA_ARGS:-}" ]; then
     E2E_CMD+=("${EXTRA_ARR[@]}")
   fi
 fi
-MCP_SUBDOMAIN="${MCP_SUBDOMAIN}" MCP_BEARER_TOKEN="${MCP_BEARER_TOKEN}" "${E2E_CMD[@]}"
+E2E_ENV=(
+  "MCP_SUBDOMAIN=${MCP_SUBDOMAIN}"
+  "MCP_BEARER_TOKEN=${MCP_BEARER_TOKEN}"
+  "MCP_OAUTH_PASSWORD=${MCP_OAUTH_PASSWORD}"
+)
+if [ -n "${MCP_OAUTH_CLIENT_ID}" ]; then
+  E2E_ENV+=("MCP_OAUTH_CLIENT_ID=${MCP_OAUTH_CLIENT_ID}")
+fi
+if [ -n "${MCP_OAUTH_CLIENT_SECRET}" ]; then
+  E2E_ENV+=("MCP_OAUTH_CLIENT_SECRET=${MCP_OAUTH_CLIENT_SECRET}")
+fi
+env "${E2E_ENV[@]}" "${E2E_CMD[@]}"
 
 echo "==> Deployment, E2E verification, and profiling complete!"

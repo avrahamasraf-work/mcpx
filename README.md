@@ -1,20 +1,22 @@
 # MCPX — Remote MCP Gateway on GCP
 
-MCPX is a self-hosted, HTTPS-protected Model Context Protocol (MCP) gateway running on a GCP Always Free `e2-micro` VM. Powered by `mcpx-gateway` — a custom Python gateway built on the official `mcp` Python SDK, Starlette, and Uvicorn (`python:3.13-slim` with `uv`/`uvx` and Node.js 22/`npx`) — it aggregates remote and local `uv`-based MCP servers over stateless Streamable HTTP behind automatic Let's Encrypt TLS, supporting both **MCP Authorization (OAuth 2.1)** for web/mobile AI apps (Gemini, Claude.ai, ChatGPT) and static Bearer token auth for CLI/IDE clients.
+MCPX is a self-hosted, HTTPS-protected Model Context Protocol (MCP) gateway running on a GCP Always Free `e2-micro` VM. Powered by `mcpx-gateway` — a custom Python gateway built on the official `mcp` Python SDK, Starlette, and Uvicorn (`python:3.13-slim` with `uv`/`uvx` and Node.js 22/`npx`) — it aggregates remote and local `uv`-based MCP servers behind automatic Let's Encrypt TLS over stateless **Streamable HTTP** and **direct REST** (`/<server>/<tool>`), with built-in **MCP skills** (`skills/`) and strictly separated **OAuth 2.1** (`MCP_OAUTH_PASSWORD`) vs static **Bearer header** (`MCP_BEARER_TOKEN`) credentials.
 
 ## Architecture
 
 ```text
-  MCP Client / Gemini / Claude.ai / ChatGPT / MCP Inspector
-                      │
-                      │ HTTPS + OAuth 2.1 JWT or Bearer <MCP_BEARER_TOKEN>
-                      ▼
+  MCP Client (Gemini, Claude.ai, ChatGPT)   OR   CLI / curl / REST / MCP Inspector
+                      │                                        │
+                      │ OAuth 2.1 PKCE JWT                     │ Authorization: Bearer <MCP_BEARER_TOKEN>
+                      └───────────────────┬────────────────────┘
+                                          ▼
        Caddy (ports 80/443, Let's Encrypt TLS, forward_auth)
           │                                     │
           │ /.well-known/*, /oauth/*            │ /mcp, /<server>/mcp, /groups/<group>/mcp
-          ▼                                     ▼
-   mcpx-oauth (:9100)              mcpx-gateway (:9000, stateless Streamable HTTP)
-   (OAuth 2.1 + PKCE + DCR)        ┌──────────┼──────────┬────────────┬──────────┬────────────┐
+          ▼                                     │ /<server>, /<server>/<tool>, /skills
+   mcpx-oauth (:9100)                           ▼
+   (OAuth 2.1 + PKCE + DCR)        mcpx-gateway (:9000, MCP + REST + skills/)
+                                   ┌──────────┼──────────┬────────────┬──────────┬────────────┐
                                    ▼          ▼          ▼            ▼          ▼            ▼
                                context7    uv-time  gemini-sound  mcpx-logs  twitterapi  huji-slurm
                              (remote HTTP)(uvx stdio)(uv stdio)   (uv stdio) (uv stdio)  (uv stdio)
@@ -25,13 +27,16 @@ MCPX is a self-hosted, HTTPS-protected Model Context Protocol (MCP) gateway runn
 
 ### Endpoints
 
-`mcpx-gateway` exposes three Streamable HTTP endpoint modes behind Caddy:
+`mcpx-gateway` exposes three Streamable HTTP MCP modes plus direct REST endpoints behind Caddy:
 
 | Mode | URL | Behavior |
 | :--- | :--- | :--- |
-| **Unified** | `https://<MCP_SUBDOMAIN>/mcp` | All enabled servers combined with `<server>__<tool>` namespaced tools and prompts |
-| **Per-server** | `https://<MCP_SUBDOMAIN>/<server-name>/mcp` | Single upstream server with its original unprefixed tool names |
-| **Group** | `https://<MCP_SUBDOMAIN>/groups/<group-name>/mcp` | Curated `<server>__<tool>` allow-list defined in `infra/groups/<group-name>.json` (e.g., `ops`) |
+| **Unified MCP** | `https://<MCP_SUBDOMAIN>/mcp` | All enabled servers combined with `<server>__<tool>` namespaced tools, prompts, and `skills__*` |
+| **Per-server MCP** | `https://<MCP_SUBDOMAIN>/<server-name>/mcp` | Single upstream server with unprefixed tool names plus `get_skill` / `skill://<server>/SKILL.md` |
+| **Group MCP** | `https://<MCP_SUBDOMAIN>/groups/<group-name>/mcp` | Curated `<server>__<tool>` allow-list defined in `infra/groups/<group-name>.json` (e.g., `ops`) with scoped skills |
+| **REST Discovery** | `GET https://<MCP_SUBDOMAIN>/<server-name>` | Lists server health, tool names, descriptions, and JSON input schemas |
+| **REST Tool Call** | `POST https://<MCP_SUBDOMAIN>/<server-name>/<tool_name>` | Calls a single tool directly with a JSON object body (empty body allowed) without MCP JSON-RPC |
+| **REST Skills** | `GET /skills`, `POST /skills/list_skills`, `POST /skills/get_skill` | Lists or fetches repo-managed `skills/*/SKILL.md` guides over plain HTTP |
 
 ### Included MCP Servers
 
@@ -86,11 +91,23 @@ Every file is the single source of truth for its entry—toggle `"enabled": true
      ```
   2. Redeploy.
 
-### 2. Manage Secrets (`mcpx.mcps.env`)
+### 2. Built-in Skills (`skills/`)
+
+MCPX includes a repo-managed `skills/` directory (`huji-slurm`, `gemini-sound`, `twitterapi`, `mcpx-logs`, `mcpx-rest`) mounted read-only into `mcpx-gateway` at `/skills`:
+
+- **Per-server MCP (`/<server>/mcp`):** servers with matching skills expose `get_skill` (optional `name` and `file` args), list `skill://<name>/SKILL.md` under `resources/list`, and advertise `get_skill` in `initialize` `instructions`.
+- **Unified MCP (`/mcp`):** exposes `skills__list_skills` and `skills__get_skill` plus all `skill://<name>/SKILL.md` resources.
+- **Group MCP (`/groups/<group>/mcp`):** scopes `skills__list_skills`, `skills__get_skill`, and `skill://` resources to servers enabled in that group.
+- **Add a new skill:** create `skills/<skill-name>/SKILL.md` with YAML frontmatter (`name`, `description`, optional `server`) and any reference files inside `skills/<skill-name>/`, then redeploy (`--check-config` validates frontmatter automatically).
+
+### 3. Manage Secrets (`mcpx.mcps.env`)
 
 Never commit secrets to git. All MCP gateway and server tokens live in `mcpx.mcps.env` (stored in Google Drive folder `mcpx/` alongside `mcpx.agent.env` and `mcpx-agent-key.json`):
 
-- `MCP_BEARER_TOKEN` — required Bearer token enforced by both Caddy (`mcpx-oauth` `forward_auth`) and `mcpx-gateway`.
+- `MCP_BEARER_TOKEN` — static Bearer token for `Authorization: Bearer <token>` headers on MCP and REST endpoints (rejected by the OAuth 2.1 consent screen).
+- `MCP_OAUTH_PASSWORD` — required OAuth 2.1 consent screen password, strictly distinct from `MCP_BEARER_TOKEN` (rejected if sent as a raw `Authorization: Bearer` header).
+- `MCP_OAUTH_SIGNING_KEY` — optional HS256 JWT signing key for OAuth access tokens (rotating invalidates previously minted OAuth JWTs).
+- `MCP_OAUTH_CLIENT_ID`, `MCP_OAUTH_CLIENT_SECRET` — optional pre-registered static OAuth 2.1 client credentials.
 - `GEMINI_TOKEN` — API key used by `gemini-sound`.
 - `GOOGLE_DRIVE_CLIENT_ID`, `GOOGLE_DRIVE_CLIENT_SECRET`, `GOOGLE_DRIVE_REFRESH_TOKEN`, and optional `GOOGLE_DRIVE_FOLDER_ID` — OAuth 2.0 credentials used by `gemini-sound` when `save_to_drive=true`.
 - `TWITTERAPI_API_KEY` — API key (`X-API-Key`) used by `twitterapi` for TwitterAPI.io.
@@ -99,7 +116,7 @@ Never commit secrets to git. All MCP gateway and server tokens live in `mcpx.mcp
 
 ### HUJI Slurm (`huji-slurm`)
 
-`huji-slurm` exposes the HUJI CS `phoenix` Slurm cluster over HTTPS at `https://<MCP_SUBDOMAIN>/huji-slurm/mcp` (and namespaced on `/mcp`). Because `bava.cs.huji.ac.il` requires a ~30s time-based OTP on SSH login, the server keeps one two-hop `asyncssh` connection (`bava.cs.huji.ac.il` → `phoenix-gw.cs.huji.ac.il`) in memory across tool calls and pins host keys on first contact in the `ssh-known-hosts` volume (`/var/lib/mcpx-ssh/known_hosts`):
+`huji-slurm` exposes the HUJI CS `phoenix` Slurm cluster over HTTPS at `https://<MCP_SUBDOMAIN>/huji-slurm/mcp` (and namespaced on `/mcp` or REST at `/huji-slurm/<tool>`). Because `bava.cs.huji.ac.il` requires a ~30s time-based OTP on SSH login, the server keeps one two-hop `asyncssh` connection (`bava.cs.huji.ac.il` → `phoenix-gw.cs.huji.ac.il`) in memory across tool calls and pins host keys on first contact in the `ssh-known-hosts` volume (`/var/lib/mcpx-ssh/known_hosts`):
 
 1. Ask the user for a fresh 6-digit OTP and call `connect(otp)`. Failed login attempts are never retried automatically.
 2. Optionally call `set_job_env(env)` right after `connect` to atomically store cluster-side secret environment variables in `$HOME/.config/huji-slurm/job.env` (`0700` dir, `0600` file, outside `$HUJI_WORK_DIR`, transmitted over SSH stdin so values never enter sbatch scripts, `ps`, or logs). `connection_status` and `submit_job` report `job_env` metadata (`names`, `count`, `set_at`, `set_in_current_connection`) without values, and the file persists across `disconnect`.
@@ -107,7 +124,7 @@ Never commit secrets to git. All MCP gateway and server tokens live in `mcpx.mcp
 4. **Debugging:** check `connection_status` (`pinned_hosts`, `last_auth_details`, `last_command`, `last_error`, `job_env`), read `huji-slurm` / `mcpx-gateway` logs via `mcpx-logs`, or invoke tools from the CLI via `scripts/mcp-call.py` (passing `{"otp":"..."}` or `{"env":...}` via `--stdin`).
 5. **Connection lifetime:** the SSH connection is lost on mcpx redeploy, a gateway restart of the `huji-slurm` process, or an idle drop by HUJI. Running cluster jobs and `$HOME/.config/huji-slurm/job.env` are unaffected; recovery is one fresh OTP and `connect(otp)`.
 
-### 3. Deploy to GCP
+### 4. Deploy to GCP
 
 With `gcloud` authenticated and `mcpx.agent.env` loaded (for `GCP_PROJECT_ID` and `DOMAIN` / `MCP_SUBDOMAIN`):
 
@@ -115,7 +132,7 @@ With `gcloud` authenticated and `mcpx.agent.env` loaded (for `GCP_PROJECT_ID` an
 MCPS_ENV_FILE=/path/to/mcpx.mcps.env bash scripts/mcp-servers.sh deploy
 ```
 
-This merges `infra/config.json` with the active `infra/servers/<name>.json` and `infra/groups/<name>.json` definitions, uploads `infra/gateway/`, configs, and `servers/` to the VM, builds and restarts Docker Compose, and runs `scripts/e2e-test.py`.
+This merges `infra/config.json` with the active `infra/servers/<name>.json` and `infra/groups/<name>.json` definitions, uploads `infra/gateway/`, configs, `servers/`, and `skills/` to the VM, builds and restarts Docker Compose, and runs `scripts/e2e-test.py`.
 
 To also run a live Gemini audio generation check during deployment:
 
@@ -123,7 +140,7 @@ To also run a live Gemini audio generation check during deployment:
 MCPS_ENV_FILE=/path/to/mcpx.mcps.env E2E_EXTRA_ARGS="--call-gemini-sound" bash scripts/mcp-servers.sh deploy
 ```
 
-### 4. Client-Side Observability (`scripts/inspect.sh`)
+### 5. Client-Side Observability (`scripts/inspect.sh`)
 
 Inspect the live gateway directly from your terminal or browser:
 
@@ -140,7 +157,7 @@ Inspect the live gateway directly from your terminal or browser:
   ```
   `scripts/inspect.sh` writes a `chmod 600` temporary config with Bearer auth, launches `@modelcontextprotocol/inspector`, and deletes the temporary file on exit.
 
-### 5. View Logs
+### 6. View Logs
 
 - **Via MCP (`mcpx-logs`):** from any connected MCP client or MCP Inspector, call:
   - `list_log_sources` — lists available log files under `/var/log/mcpx` (`mcpx-gateway`, `caddy`, `mcpx-oauth`, `mcpx-logs`, `gemini-sound`, etc.).
@@ -151,20 +168,21 @@ Inspect the live gateway directly from your terminal or browser:
     --command='cd ~/mcp-server && sudo docker compose logs --tail=100'
   ```
 
-### 6. Connect Any MCP Client
+### 7. Connect via MCP or Direct REST
 
-Choose whichever Streamable HTTP endpoint fits your client:
+Choose whichever protocol fits your client:
 
-- **Unified (all enabled servers, `<server>__<tool>` namespaced):** `https://<MCP_SUBDOMAIN>/mcp`
-- **Per-server (original unprefixed tool names):** `https://<MCP_SUBDOMAIN>/<server-name>/mcp` (for example, `https://mcpx.duckdns.org/uv-time/mcp`)
-- **Group (curated `<server>__<tool>` allow-list):** `https://<MCP_SUBDOMAIN>/groups/<group-name>/mcp` (for example, `https://mcpx.duckdns.org/groups/ops/mcp`)
+- **Unified MCP (all enabled servers, `<server>__<tool>` namespaced):** `https://<MCP_SUBDOMAIN>/mcp`
+- **Per-server MCP (original unprefixed tool names + `get_skill`):** `https://<MCP_SUBDOMAIN>/<server-name>/mcp` (for example, `https://mcpx.duckdns.org/uv-time/mcp`)
+- **Group MCP (curated `<server>__<tool>` allow-list):** `https://<MCP_SUBDOMAIN>/groups/<group-name>/mcp` (for example, `https://mcpx.duckdns.org/groups/ops/mcp`)
+- **Direct REST (`GET /<server>`, `POST /<server>/<tool>`, `/skills`):** call any tool with `curl` or any HTTP client without speaking MCP JSON-RPC.
 
 #### Option A — OAuth 2.1 (Gemini Custom Connected Apps, Claude.ai, ChatGPT)
 1. Paste `https://<MCP_SUBDOMAIN>/mcp`, `https://<MCP_SUBDOMAIN>/<server-name>/mcp`, or `https://<MCP_SUBDOMAIN>/groups/<group-name>/mcp` as the MCP Server URL.
 2. Leave Client ID / Client Secret blank to use Dynamic Client Registration (RFC 7591), **or** enter the optional pre-registered `MCP_OAUTH_CLIENT_ID` and `MCP_OAUTH_CLIENT_SECRET` configured in `mcpx.mcps.env`.
-3. When redirected to the MCPX consent screen, enter your `MCP_OAUTH_PASSWORD` (defaults to `MCP_BEARER_TOKEN`) and click **Authorize**.
+3. When redirected to the MCPX consent screen, enter your `MCP_OAUTH_PASSWORD` (distinct from `MCP_BEARER_TOKEN`) and click **Authorize**.
 
-#### Option B — Static Bearer Token (CLIs, IDEs, MCP Inspector)
+#### Option B — Static Bearer Token (CLIs, IDEs, MCP Inspector, REST)
 - **Header:** `Authorization: Bearer <MCP_BEARER_TOKEN>`
 
 ```json
@@ -193,4 +211,28 @@ Choose whichever Streamable HTTP endpoint fits your client:
     }
   }
 }
+```
+
+#### Option C — Direct REST API (`curl` / Webhooks / Scripts)
+
+```bash
+# Discover tools and JSON schemas on a server
+curl -sS -H "Authorization: Bearer $MCP_BEARER_TOKEN" \
+  "https://mcpx.duckdns.org/uv-time"
+
+# Invoke any tool with JSON arguments (or empty body for no-arg tools)
+curl -sS -X POST \
+  -H "Authorization: Bearer $MCP_BEARER_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"timezone":"UTC"}' \
+  "https://mcpx.duckdns.org/uv-time/get_current_time"
+
+# List or fetch MCPX usage skills over REST
+curl -sS -H "Authorization: Bearer $MCP_BEARER_TOKEN" \
+  "https://mcpx.duckdns.org/skills"
+curl -sS -X POST \
+  -H "Authorization: Bearer $MCP_BEARER_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"huji-slurm"}' \
+  "https://mcpx.duckdns.org/skills/get_skill"
 ```

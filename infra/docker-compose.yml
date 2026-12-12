@@ -28,6 +28,7 @@ services:
     volumes:
       - ./config.json:/config/config.json:ro
       - ./servers:/servers:ro
+      - ./skills:/skills:ro
       - uv-cache:/root/.cache/uv
       - npm-cache:/root/.npm
       - mcpx-logs:/var/log/mcpx

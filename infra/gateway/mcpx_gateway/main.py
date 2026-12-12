@@ -18,6 +18,7 @@ import uvicorn
 
 from mcpx_gateway.app import create_app
 from mcpx_gateway.config import ConfigError, load_config
+from mcpx_gateway.skills import SkillRegistry
 
 DEFAULT_LOG_DIR = "/var/log/mcpx"
 LOG_MAX_BYTES = 5 * 1024 * 1024
@@ -81,6 +82,7 @@ def main(argv: list[str] | None = None) -> None:
 
     try:
         config = load_config(args.config)
+        skills = SkillRegistry(config.gateway.skills_dir)
     except ConfigError as exc:
         print(f"mcpx-gateway: invalid config: {exc}", file=sys.stderr)
         sys.exit(1)
@@ -88,15 +90,17 @@ def main(argv: list[str] | None = None) -> None:
     if args.check_config:
         server_names = ", ".join(config.servers.keys())
         group_names = ", ".join(config.groups.keys()) or "(none)"
+        skill_names = ", ".join(s.name for s in skills.all_skills()) or "(none)"
         print(
             f"mcpx-gateway config OK: "
             f"{len(config.servers)} servers [{server_names}], "
-            f"{len(config.groups)} groups [{group_names}]"
+            f"{len(config.groups)} groups [{group_names}], "
+            f"{len(skills.all_skills())} skills [{skill_names}]"
         )
         return
 
     configure_logging(enable_file_log=True)
-    app = create_app(config)
+    app = create_app(config, skills=skills)
     uvicorn.run(
         app,
         host=config.gateway.host,

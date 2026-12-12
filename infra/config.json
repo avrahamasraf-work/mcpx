@@ -9,7 +9,8 @@
     "reconnectInterval": 15,
     "authTokens": [
       "${MCP_BEARER_TOKEN}"
-    ]
+    ],
+    "skillsDir": "/skills"
   },
   "servers": {},
   "groups": {}

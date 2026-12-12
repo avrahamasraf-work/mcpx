@@ -1,9 +1,8 @@
 """MCP server builders for per-server, unified, and group-scoped gateway endpoints.
 
 Fits into MCPX as the protocol routing layer between `app.py`'s Streamable HTTP
-session managers and `upstream.py`'s `UpstreamRegistry`. Registers low-level MCP
-request handlers directly so upstream `CallToolResult` payloads (including audio,
-images, structured content, and `isError`) pass through without loss.
+session managers, `upstream.py`'s `UpstreamRegistry`, and `skills.py`'s `SkillRegistry`.
+Registers low-level MCP handlers so upstream payloads and built-in skills pass cleanly.
 """
 
 from __future__ import annotations
@@ -13,6 +12,7 @@ from mcp.server.lowlevel import Server
 from mcp.shared.exceptions import McpError
 
 from mcpx_gateway.config import GroupConfig
+from mcpx_gateway.skills import SkillRegistry
 from mcpx_gateway.upstream import UpstreamClient, UpstreamRegistry
 
 _NAMESPACE_SEP = "__"
@@ -48,17 +48,44 @@ def _find_resource_owner(clients: list[UpstreamClient], uri: str) -> UpstreamCli
     return None
 
 
-def build_server_mcp(server_name: str, registry: UpstreamRegistry, version: str) -> Server:
-    """Build a direct MCP server proxying one upstream with unprefixed tool names."""
-    server = Server(name=server_name, version=version)
+def _has_upstream_tool(client: UpstreamClient | None, tool_name: str) -> bool:
+    return bool(client and client.healthy and any(tool.name == tool_name for tool in client.tools))
+
+
+def build_server_mcp(
+    server_name: str,
+    registry: UpstreamRegistry,
+    skills: SkillRegistry,
+    version: str,
+) -> Server:
+    """Build a direct MCP server proxying one upstream with unprefixed tools and its own skill."""
+    server_skills = skills.skills_for_server(server_name)
+    primary = (
+        next((s for s in server_skills if s.name == server_name), server_skills[0])
+        if server_skills
+        else None
+    )
+    instructions = (
+        f"Skill available: call get_skill (or read resource skill://{primary.name}/SKILL.md) "
+        f"for usage instructions before calling {server_name} tools."
+        if primary is not None
+        else None
+    )
+    server = Server(name=server_name, version=version, instructions=instructions)
 
     async def _list_tools(_req: types.ListToolsRequest) -> types.ServerResult:
         client = registry.get(server_name)
         tools = list(client.tools) if client and client.healthy else []
+        if server_skills and not _has_upstream_tool(client, "get_skill"):
+            tools.append(skills.build_get_skill_tool("get_skill", server_skills, default_skill=primary))
         return types.ServerResult(types.ListToolsResult(tools=tools))
 
     async def _call_tool(req: types.CallToolRequest) -> types.ServerResult:
         client = registry.get(server_name)
+        if req.params.name == "get_skill" and server_skills and not _has_upstream_tool(client, "get_skill"):
+            return types.ServerResult(
+                skills.call_get_skill(req.params.arguments, server_skills, default_skill=primary)
+            )
         if client is None:
             raise McpError(
                 types.ErrorData(
@@ -72,9 +99,14 @@ def build_server_mcp(server_name: str, registry: UpstreamRegistry, version: str)
     async def _list_resources(_req: types.ListResourcesRequest) -> types.ServerResult:
         client = registry.get(server_name)
         resources = list(client.resources) if client and client.healthy else []
+        if server_skills:
+            resources.extend(skills.list_resources(server_skills))
         return types.ServerResult(types.ListResourcesResult(resources=resources))
 
     async def _read_resource(req: types.ReadResourceRequest) -> types.ServerResult:
+        uri_str = str(req.params.uri)
+        if uri_str.startswith("skill://"):
+            return types.ServerResult(skills.read_resource(uri_str, server_skills))
         client = registry.get(server_name)
         if client is None:
             raise McpError(
@@ -112,18 +144,39 @@ def build_server_mcp(server_name: str, registry: UpstreamRegistry, version: str)
     return server
 
 
-def build_unified_mcp(gateway_name: str, registry: UpstreamRegistry, version: str) -> Server:
-    """Build the unified `/mcp` server aggregating all healthy upstreams with `<server>__` prefixes."""
-    server = Server(name=gateway_name, version=version)
+def build_unified_mcp(
+    gateway_name: str,
+    registry: UpstreamRegistry,
+    skills: SkillRegistry,
+    version: str,
+) -> Server:
+    """Build the unified `/mcp` server aggregating all healthy upstreams and gateway skills."""
+    all_skills = skills.all_skills()
+    instructions = (
+        "Skills available: call skills__list_skills and skills__get_skill "
+        "(or read skill://<name>/SKILL.md resources) for MCPX server usage guides."
+        if all_skills
+        else None
+    )
+    server = Server(name=gateway_name, version=version, instructions=instructions)
 
     async def _list_tools(_req: types.ListToolsRequest) -> types.ServerResult:
         tools: list[types.Tool] = []
         for client in registry.healthy_clients():
             for tool in client.tools:
                 tools.append(tool.model_copy(update={"name": _namespace(client.config.name, tool.name)}))
+        if all_skills:
+            tools.append(skills.build_list_skills_tool("skills__list_skills", all_skills))
+            tools.append(skills.build_get_skill_tool("skills__get_skill", all_skills))
         return types.ServerResult(types.ListToolsResult(tools=tools))
 
     async def _call_tool(req: types.CallToolRequest) -> types.ServerResult:
+        if all_skills:
+            if req.params.name == "skills__list_skills":
+                return types.ServerResult(skills.call_list_skills(all_skills))
+            if req.params.name == "skills__get_skill":
+                return types.ServerResult(skills.call_get_skill(req.params.arguments, all_skills))
+
         server_name, tool_name = _split_namespace(req.params.name)
         client = registry.get(server_name)
         if client is None:
@@ -140,10 +193,14 @@ def build_unified_mcp(gateway_name: str, registry: UpstreamRegistry, version: st
         resources: list[types.Resource] = []
         for client in registry.healthy_clients():
             resources.extend(client.resources)
+        if all_skills:
+            resources.extend(skills.list_resources(all_skills))
         return types.ServerResult(types.ListResourcesResult(resources=resources))
 
     async def _read_resource(req: types.ReadResourceRequest) -> types.ServerResult:
         uri_str = str(req.params.uri)
+        if uri_str.startswith("skill://"):
+            return types.ServerResult(skills.read_resource(uri_str, all_skills))
         owner = _find_resource_owner(registry.healthy_clients(), uri_str)
         if owner is None:
             raise McpError(
@@ -186,12 +243,29 @@ def build_unified_mcp(gateway_name: str, registry: UpstreamRegistry, version: st
     return server
 
 
-def build_group_mcp(group: GroupConfig, registry: UpstreamRegistry, version: str) -> Server:
-    """Build a group-scoped `/groups/<group>/mcp` server enforcing per-server tool allow-lists."""
+def build_group_mcp(
+    group: GroupConfig,
+    registry: UpstreamRegistry,
+    skills: SkillRegistry,
+    version: str,
+) -> Server:
+    """Build a group-scoped `/groups/<group>/mcp` server enforcing tool and skill allow-lists."""
+    group_skills = skills.skills_for_group(group)
+    skill_hint = (
+        "Skills available: call skills__list_skills and skills__get_skill "
+        "(or read skill://<name>/SKILL.md resources) for allowed server guides."
+    )
+    if group.description and group_skills:
+        instructions: str | None = f"{group.description}\n{skill_hint}"
+    elif group_skills:
+        instructions = skill_hint
+    else:
+        instructions = group.description or None
+
     server = Server(
         name=f"mcpx-group-{group.name}",
         version=version,
-        instructions=group.description or None,
+        instructions=instructions,
     )
 
     def _wildcard_clients() -> list[UpstreamClient]:
@@ -214,9 +288,18 @@ def build_group_mcp(group: GroupConfig, registry: UpstreamRegistry, version: str
             for tool in client.tools:
                 if allowed is None or tool.name in allowed:
                     tools.append(tool.model_copy(update={"name": _namespace(server_name, tool.name)}))
+        if group_skills:
+            tools.append(skills.build_list_skills_tool("skills__list_skills", group_skills))
+            tools.append(skills.build_get_skill_tool("skills__get_skill", group_skills))
         return types.ServerResult(types.ListToolsResult(tools=tools))
 
     async def _call_tool(req: types.CallToolRequest) -> types.ServerResult:
+        if group_skills:
+            if req.params.name == "skills__list_skills":
+                return types.ServerResult(skills.call_list_skills(group_skills))
+            if req.params.name == "skills__get_skill":
+                return types.ServerResult(skills.call_get_skill(req.params.arguments, group_skills))
+
         server_name, tool_name = _split_namespace(req.params.name)
         spec = group.servers.get(server_name)
         if spec is None or (spec != "*" and tool_name not in spec):
@@ -241,10 +324,14 @@ def build_group_mcp(group: GroupConfig, registry: UpstreamRegistry, version: str
         resources: list[types.Resource] = []
         for client in _wildcard_clients():
             resources.extend(client.resources)
+        if group_skills:
+            resources.extend(skills.list_resources(group_skills))
         return types.ServerResult(types.ListResourcesResult(resources=resources))
 
     async def _read_resource(req: types.ReadResourceRequest) -> types.ServerResult:
         uri_str = str(req.params.uri)
+        if uri_str.startswith("skill://"):
+            return types.ServerResult(skills.read_resource(uri_str, group_skills))
         owner = _find_resource_owner(_wildcard_clients(), uri_str)
         if owner is None:
             raise McpError(

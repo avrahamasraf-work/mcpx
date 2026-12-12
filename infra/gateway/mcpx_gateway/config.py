@@ -17,7 +17,7 @@ from typing import Any, Literal
 _ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(ms|s|m|h)?\s*$", re.IGNORECASE)
 _PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-_RESERVED_SERVER_NAMES = frozenset({"mcp", "groups", "oauth", "_healthz", "_readyz"})
+_RESERVED_SERVER_NAMES = frozenset({"mcp", "groups", "oauth", "skills", "_healthz", "_readyz"})
 
 TransportType = Literal["stdio", "streamable-http"]
 
@@ -36,6 +36,7 @@ class GatewaySettings:
     ping_interval: float
     reconnect_interval: float
     auth_tokens: tuple[str, ...]
+    skills_dir: Path
 
 
 @dataclass(frozen=True)
@@ -147,6 +148,10 @@ def _parse_gateway(raw: Any) -> GatewaySettings:
         raise ConfigError("'gateway.authTokens' must be a list of strings")
     auth_tokens = tuple(t.strip() for t in raw_tokens if t.strip())
 
+    skills_dir_raw = raw.get("skillsDir", "/skills")
+    if not isinstance(skills_dir_raw, str) or not skills_dir_raw.strip():
+        raise ConfigError("'gateway.skillsDir' must be a non-empty string")
+
     return GatewaySettings(
         name=name.strip(),
         version=version.strip(),
@@ -156,6 +161,7 @@ def _parse_gateway(raw: Any) -> GatewaySettings:
         ping_interval=ping_interval,
         reconnect_interval=reconnect_interval,
         auth_tokens=auth_tokens,
+        skills_dir=Path(skills_dir_raw.strip()),
     )
 
 

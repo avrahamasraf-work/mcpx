@@ -192,6 +192,7 @@ class McpStreamableClient:
         self.bearer_token = bearer_token
         self.timeout = timeout
         self.session_id: Optional[str] = None
+        self.init_result: dict[str, Any] = {}
         self._req_id = 0
 
     def _headers(self) -> dict[str, str]:
@@ -256,7 +257,7 @@ class McpStreamableClient:
         return res.elapsed_ms
 
     def initialize(self) -> float:
-        _, ms = self.rpc(
+        resp, ms = self.rpc(
             "initialize",
             {
                 "protocolVersion": "2025-03-26",
@@ -264,6 +265,7 @@ class McpStreamableClient:
                 "clientInfo": {"name": "mcpx-e2e-test", "version": "1.0.0"},
             },
         )
+        self.init_result = resp.get("result", {})
         self.notify("notifications/initialized")
         return ms
 
@@ -274,6 +276,15 @@ class McpStreamableClient:
 
     def call_tool(self, name: str, arguments: dict[str, Any]) -> tuple[dict[str, Any], float]:
         resp, ms = self.rpc("tools/call", {"name": name, "arguments": arguments})
+        return resp.get("result", {}), ms
+
+    def list_resources(self) -> tuple[list[dict[str, Any]], float]:
+        resp, ms = self.rpc("resources/list", {})
+        resources = resp.get("result", {}).get("resources", [])
+        return resources, ms
+
+    def read_resource(self, uri: str) -> tuple[dict[str, Any], float]:
+        resp, ms = self.rpc("resources/read", {"uri": uri})
         return resp.get("result", {}), ms
 
 
@@ -327,8 +338,10 @@ def _assert_rfc9728_challenge(res: HttpResult, label: str) -> str:
 def run_security_and_health_checks(
     base_url: str,
     token: str,
+    oauth_password: str,
     probe_server: str,
     probe_group: Optional[str],
+    probe_rest_path: str,
     skip_oauth: bool,
 ) -> None:
     print("==> Security & Auth integration tests")
@@ -344,6 +357,19 @@ def run_security_and_health_checks(
         assert r_bad_auth.status == 401, f"Expected 401 for bad token on /_healthz, got {r_bad_auth.status}"
         _assert_rfc9728_challenge(r_bad_auth, "GET /_healthz (bad token)")
         print(f"    PASS  GET /_healthz (wrong token)           -> HTTP 401 + RFC 9728 ({r_bad_auth.elapsed_ms:.1f} ms)")
+
+        if oauth_password:
+            oauth_as_bearer = {"Authorization": f"Bearer {oauth_password}"}
+            for label, method, path, body in (
+                ("GET /_healthz", "GET", "/_healthz", None),
+                ("POST /mcp", "POST", "/mcp", rpc_probe),
+                (f"POST {probe_rest_path}", "POST", probe_rest_path, {}),
+            ):
+                r_sep = http_request(f"{base_url}{path}", method=method, headers=oauth_as_bearer, payload=body)
+                assert r_sep.status == 401, (
+                    f"Expected 401 when using MCP_OAUTH_PASSWORD as Bearer on {label}, got {r_sep.status}"
+                )
+            print("    PASS  Token separation (OAuth password rejected as Bearer on health/MCP/REST) -> HTTP 401")
 
     r_unified_no_auth = http_request(f"{base_url}/mcp", method="POST", payload=rpc_probe)
     assert r_unified_no_auth.status == 401, (
@@ -393,9 +419,11 @@ def run_security_and_health_checks(
     assert health_json.get("status") == "ok", f"Unexpected /_healthz payload: {health_json}"
     assert isinstance(health_json.get("serverCount"), int), f"Missing serverCount in /_healthz: {health_json}"
     assert isinstance(health_json.get("groupCount"), int), f"Missing groupCount in /_healthz: {health_json}"
+    assert isinstance(health_json.get("skillCount"), int), f"Missing skillCount in /_healthz: {health_json}"
     print(
         f"    PASS  GET /_healthz (authorized)            -> HTTP 200 ({r_health.elapsed_ms:.1f} ms) "
-        f"servers={health_json.get('serverCount')} groups={health_json.get('groupCount')}"
+        f"servers={health_json.get('serverCount')} groups={health_json.get('groupCount')} "
+        f"skills={health_json.get('skillCount')}"
     )
 
     r_ready = http_request(f"{base_url}/_readyz", headers=auth_headers)
@@ -410,9 +438,13 @@ def run_security_and_health_checks(
 
 def run_oauth_e2e(
     base_url: str,
+    bearer_token: str,
     consent_password: str,
     probe_server: str,
     probe_group: Optional[str],
+    active_servers: list[str],
+    oauth_client_id: str = "",
+    oauth_client_secret: str = "",
 ) -> None:
     print("\n==> E2E test: MCP Authorization (OAuth 2.1 discovery, DCR, PKCE, JWT, refresh, revoke)")
 
@@ -488,6 +520,35 @@ def run_oauth_e2e(
     assert csrf_match, "Missing csrf_token in consent HTML"
     csrf_token = csrf_match.group(1)
 
+    # Negative check: static MCP_BEARER_TOKEN must NEVER authorize the OAuth 2.1 consent screen.
+    bad_pw_body = urllib.parse.urlencode(
+        {
+            "csrf_token": csrf_token,
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "state": state,
+            "scope": "mcp:tools",
+            "resource": issuer,
+            "code_challenge": code_challenge,
+            "code_challenge_method": "S256",
+            "password": bearer_token,
+            "action": "approve",
+        }
+    ).encode("utf-8")
+    r_wrong_pw = http_request(
+        authz_url,
+        method="POST",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        raw_body=bad_pw_body,
+    )
+    assert r_wrong_pw.status == 401, (
+        f"Expected 401 when submitting static Bearer token to OAuth consent screen, got {r_wrong_pw.status}"
+    )
+    csrf_retry_match = re.search(r'name="csrf_token"\s+value="([^"]+)"', r_wrong_pw.body)
+    assert csrf_retry_match, "Missing csrf_token in consent retry HTML"
+    csrf_token = csrf_retry_match.group(1)
+    print("    PASS  Consent separation (static Bearer token rejected on /oauth/authorize) -> HTTP 401")
+
     form_body = urllib.parse.urlencode(
         {
             "csrf_token": csrf_token,
@@ -538,8 +599,7 @@ def run_oauth_e2e(
     refresh_token = tok_json["refresh_token"]
     print(f"    PASS  OAuth 2.1 PKCE code -> JWT         -> token_type={tok_json.get('token_type')}")
 
-    # 7. Real MCP initialize + tools/list authenticated ONLY by the OAuth 2.1 JWT
-    #    across unified (/mcp), per-server (/<probe>/mcp), and group (/groups/<group>/mcp).
+    # 7. Real MCP initialize + tools/list + REST call authenticated ONLY by the OAuth 2.1 JWT.
     jwt_targets = [
         ("unified /mcp", f"{base_url}/mcp"),
         (f"/{probe_server}/mcp", f"{base_url}/{probe_server}/mcp"),
@@ -556,6 +616,21 @@ def run_oauth_e2e(
             f"    PASS  MCP via OAuth JWT ({label}) -> "
             f"init={init_ms:.1f}ms tools/list={list_ms:.1f}ms count={len(tools)}"
         )
+
+    rest_jwt_path = "/uv-time/get_current_time" if "uv-time" in active_servers else "/skills/list_skills"
+    rest_jwt_body = {"timezone": "UTC"} if "uv-time" in active_servers else {}
+    r_rest_jwt = http_request(
+        f"{base_url}{rest_jwt_path}",
+        method="POST",
+        headers={"Authorization": f"Bearer {access_token}"},
+        payload=rest_jwt_body,
+    )
+    assert r_rest_jwt.status == 200, (
+        f"REST call with OAuth JWT failed: HTTP {r_rest_jwt.status} {r_rest_jwt.body}"
+    )
+    rest_jwt_json = json.loads(r_rest_jwt.body)
+    assert rest_jwt_json.get("ok") is True, f"Unexpected REST OAuth JWT response: {rest_jwt_json}"
+    print(f"    PASS  REST via OAuth JWT ({rest_jwt_path}) -> HTTP 200 ({r_rest_jwt.elapsed_ms:.1f} ms)")
 
     # 8. Refresh token rotation & replay protection.
     refresh_body = urllib.parse.urlencode(
@@ -592,6 +667,119 @@ def run_oauth_e2e(
     )
     assert r_rev.status == 200, f"Token revocation failed: HTTP {r_rev.status}"
     print("    PASS  Refresh rotation + replay block + RFC 7009 revoke")
+
+    # 10. Optional pre-registered static OAuth client credentials check.
+    if oauth_client_id and oauth_client_secret:
+        static_redirect = "http://127.0.0.1:43211/callback"
+        static_verifier = secrets.token_urlsafe(48)
+        static_challenge = base64.urlsafe_b64encode(
+            hashlib.sha256(static_verifier.encode("ascii")).digest()
+        ).rstrip(b"=").decode("ascii")
+        static_state = secrets.token_hex(12)
+
+        static_query = urllib.parse.urlencode(
+            {
+                "response_type": "code",
+                "client_id": oauth_client_id,
+                "redirect_uri": static_redirect,
+                "state": static_state,
+                "scope": "mcp:tools",
+                "resource": issuer,
+                "code_challenge": static_challenge,
+                "code_challenge_method": "S256",
+            }
+        )
+        r_static_form = http_request(f"{authz_url}?{static_query}")
+        assert r_static_form.status == 200, (
+            f"Static client GET /oauth/authorize failed: HTTP {r_static_form.status} {r_static_form.body[:300]}"
+        )
+        static_csrf_match = re.search(r'name="csrf_token"\s+value="([^"]+)"', r_static_form.body)
+        assert static_csrf_match, "Missing csrf_token in static client consent HTML"
+
+        static_form_body = urllib.parse.urlencode(
+            {
+                "csrf_token": static_csrf_match.group(1),
+                "client_id": oauth_client_id,
+                "redirect_uri": static_redirect,
+                "state": static_state,
+                "scope": "mcp:tools",
+                "resource": issuer,
+                "code_challenge": static_challenge,
+                "code_challenge_method": "S256",
+                "password": consent_password,
+                "action": "approve",
+            }
+        ).encode("utf-8")
+        r_static_approve = http_request(
+            authz_url,
+            method="POST",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            raw_body=static_form_body,
+        )
+        assert r_static_approve.status == 302, (
+            f"Expected 302 for static client consent, got {r_static_approve.status}"
+        )
+        static_loc = r_static_approve.headers.get("location", "")
+        static_code = urllib.parse.parse_qs(urllib.parse.urlsplit(static_loc).query).get("code", [""])[0]
+        assert static_code, f"Missing code in static client redirect: {static_loc}"
+
+        r_bad_secret = http_request(
+            token_url,
+            method="POST",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            raw_body=urllib.parse.urlencode(
+                {
+                    "grant_type": "authorization_code",
+                    "code": static_code,
+                    "client_id": oauth_client_id,
+                    "client_secret": "wrong-static-secret",
+                    "redirect_uri": static_redirect,
+                    "code_verifier": static_verifier,
+                    "resource": issuer,
+                }
+            ).encode("utf-8"),
+        )
+        assert r_bad_secret.status == 401, (
+            f"Expected 401 for wrong static client_secret, got {r_bad_secret.status}"
+        )
+
+        r_static_tok = http_request(
+            token_url,
+            method="POST",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            raw_body=urllib.parse.urlencode(
+                {
+                    "grant_type": "authorization_code",
+                    "code": static_code,
+                    "client_id": oauth_client_id,
+                    "client_secret": oauth_client_secret,
+                    "redirect_uri": static_redirect,
+                    "code_verifier": static_verifier,
+                    "resource": issuer,
+                }
+            ).encode("utf-8"),
+        )
+        assert r_static_tok.status == 200, (
+            f"Static client token exchange failed: HTTP {r_static_tok.status} {r_static_tok.body}"
+        )
+        static_tok_json = json.loads(r_static_tok.body)
+        static_access = static_tok_json["access_token"]
+        static_refresh = static_tok_json["refresh_token"]
+
+        r_static_skills = http_request(
+            f"{base_url}/skills",
+            headers={"Authorization": f"Bearer {static_access}"},
+        )
+        assert r_static_skills.status == 200, (
+            f"GET /skills with static OAuth client JWT failed: HTTP {r_static_skills.status}"
+        )
+        http_request(
+            revoke_url,
+            method="POST",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            raw_body=urllib.parse.urlencode({"token": static_refresh}).encode("utf-8"),
+        )
+        print(f"    PASS  Static OAuth client ({oauth_client_id}) secret check + JWT + revoke")
 
 
 def run_uv_time_e2e(base_url: str, token: str) -> McpStreamableClient:
@@ -1044,6 +1232,394 @@ def run_generic_group_e2e(base_url: str, token: str, group_name: str) -> McpStre
     return client
 
 
+def run_skills_e2e(
+    base_url: str,
+    token: str,
+    active_servers: list[str],
+    active_groups: list[str],
+) -> None:
+    print("\n==> E2E test: Built-in Skills (per-server MCP, unified /mcp, group /groups/*/mcp)")
+    expected_all_skills = {"huji-slurm", "gemini-sound", "twitterapi", "mcpx-logs", "mcpx-rest"}
+    skilled_servers = [s for s in ("huji-slurm", "gemini-sound", "twitterapi", "mcpx-logs") if s in active_servers]
+    checked_isolation = False
+
+    for srv in skilled_servers:
+        client = McpStreamableClient(f"{base_url}/{srv}/mcp", token)
+        init_ms = client.initialize()
+        instructions = str(client.init_result.get("instructions") or "")
+        assert "get_skill" in instructions, (
+            f"Expected initialize instructions on /{srv}/mcp to mention get_skill, got: {instructions!r}"
+        )
+
+        tools, list_ms = client.list_tools()
+        tool_names = [t.get("name") for t in tools]
+        assert "get_skill" in tool_names, f"Expected get_skill on /{srv}/mcp, got {tool_names}"
+
+        skill_res, call_ms = client.call_tool("get_skill", {})
+        assert not skill_res.get("isError"), f"get_skill on /{srv}/mcp returned error: {skill_res}"
+        tool_text = " ".join(str(c.get("text", "")) for c in skill_res.get("content", [])).strip()
+        assert srv in tool_text and "#" in tool_text, f"Unexpected get_skill output on /{srv}/mcp: {tool_text[:200]}"
+
+        resources, r_list_ms = client.list_resources()
+        uris = [str(r.get("uri")) for r in resources]
+        expected_uri = f"skill://{srv}/SKILL.md"
+        assert expected_uri in uris, f"Expected resource {expected_uri} on /{srv}/mcp, got {uris}"
+
+        read_res, r_read_ms = client.read_resource(expected_uri)
+        contents = read_res.get("contents") or []
+        assert contents and str(contents[0].get("text", "")).strip() == tool_text, (
+            f"Resource {expected_uri} did not match get_skill output on /{srv}/mcp"
+        )
+
+        if not checked_isolation:
+            bad_res, _ = client.rpc(
+                "tools/call",
+                {"name": "get_skill", "arguments": {"name": "mcpx-rest"}},
+                allow_error=True,
+            )
+            assert ("error" in bad_res) or (bad_res.get("result", {}).get("isError") is True), (
+                f"Expected cross-server skill fetch on /{srv}/mcp to fail, got: {bad_res}"
+            )
+            checked_isolation = True
+
+        print(
+            f"    PASS  /{srv}/mcp skill init={init_ms:.1f}ms tools/list={list_ms:.1f}ms "
+            f"get_skill={call_ms:.1f}ms res_list={r_list_ms:.1f}ms res_read={r_read_ms:.1f}ms"
+        )
+
+    if "uv-time" in active_servers:
+        uv_client = McpStreamableClient(f"{base_url}/uv-time/mcp", token)
+        uv_client.initialize()
+        uv_tools, _ = uv_client.list_tools()
+        uv_tool_names = [t.get("name") for t in uv_tools]
+        assert "get_skill" not in uv_tool_names, (
+            f"Did not expect get_skill on /uv-time/mcp without matching skill: {uv_tool_names}"
+        )
+        print("    PASS  /uv-time/mcp omits get_skill (no uv-time skill)")
+
+    # Unified /mcp skills
+    unified = McpStreamableClient(f"{base_url}/mcp", token)
+    unified.initialize()
+    uni_tools, _ = unified.list_tools()
+    uni_names = [t.get("name") for t in uni_tools]
+    assert "skills__list_skills" in uni_names and "skills__get_skill" in uni_names, (
+        f"Expected skills__list_skills & skills__get_skill on /mcp, got {uni_names}"
+    )
+    list_res, uni_list_ms = unified.call_tool("skills__list_skills", {})
+    list_data = _parse_tool_json(list_res, "unified skills__list_skills")
+    listed_names = {s.get("name") for s in list_data.get("skills", [])}
+    missing = expected_all_skills - listed_names
+    assert not missing, f"Missing skills in unified skills__list_skills: {missing} (got {listed_names})"
+
+    rest_skill_res, uni_get_ms = unified.call_tool("skills__get_skill", {"name": "mcpx-rest"})
+    assert not rest_skill_res.get("isError"), f"unified skills__get_skill(mcpx-rest) failed: {rest_skill_res}"
+    rest_skill_text = " ".join(str(c.get("text", "")) for c in rest_skill_res.get("content", [])).strip()
+    assert "/<server-name>/<tool_name>" in rest_skill_text, (
+        f"Unexpected mcpx-rest skill text on /mcp: {rest_skill_text[:200]}"
+    )
+
+    uni_resources, _ = unified.list_resources()
+    uni_uris = [str(r.get("uri")) for r in uni_resources]
+    assert "skill://mcpx-rest/SKILL.md" in uni_uris, f"Missing skill://mcpx-rest/SKILL.md in /mcp resources: {uni_uris}"
+    uni_read, _ = unified.read_resource("skill://mcpx-rest/SKILL.md")
+    assert str(uni_read.get("contents", [{}])[0].get("text", "")).strip() == rest_skill_text
+    print(
+        f"    PASS  unified /mcp skills (count={len(listed_names)} "
+        f"list={uni_list_ms:.1f}ms get(mcpx-rest)={uni_get_ms:.1f}ms)"
+    )
+
+    # Group /groups/ops/mcp scoped skills
+    if "ops" in active_groups:
+        ops = McpStreamableClient(f"{base_url}/groups/ops/mcp", token)
+        ops.initialize()
+        ops_tools, _ = ops.list_tools()
+        ops_names = [t.get("name") for t in ops_tools]
+        assert "skills__list_skills" in ops_names and "skills__get_skill" in ops_names, (
+            f"Expected skills tools in /groups/ops/mcp, got {ops_names}"
+        )
+        ops_list_res, _ = ops.call_tool("skills__list_skills", {})
+        ops_skill_names = {s.get("name") for s in _parse_tool_json(ops_list_res, "ops skills__list_skills").get("skills", [])}
+        assert "mcpx-logs" in ops_skill_names, f"Expected mcpx-logs skill in ops group: {ops_skill_names}"
+        for forbidden in ("huji-slurm", "gemini-sound"):
+            assert forbidden not in ops_skill_names, (
+                f"Skill '{forbidden}' leaked into /groups/ops/mcp: {ops_skill_names}"
+            )
+
+        ops_get_res, _ = ops.call_tool("skills__get_skill", {"name": "mcpx-logs"})
+        assert not ops_get_res.get("isError"), f"ops skills__get_skill(mcpx-logs) failed: {ops_get_res}"
+
+        denied_skill, _ = ops.rpc(
+            "tools/call",
+            {"name": "skills__get_skill", "arguments": {"name": "huji-slurm"}},
+            allow_error=True,
+        )
+        assert ("error" in denied_skill) or (denied_skill.get("result", {}).get("isError") is True), (
+            f"Expected disallowed skill huji-slurm to be rejected in /groups/ops/mcp: {denied_skill}"
+        )
+        print(f"    PASS  /groups/ops/mcp scoped skills (allowed={sorted(ops_skill_names)})")
+
+
+def run_rest_e2e(
+    base_url: str,
+    token: str,
+    oauth_password: str,
+    active_servers: list[str],
+    logs_client: Optional[McpStreamableClient],
+    skip_oauth: bool,
+) -> None:
+    print("\n==> E2E test: Direct REST API (GET /<server>, POST /<server>/<tool>, /skills)")
+    auth_headers = {"Authorization": f"Bearer {token}"}
+    probe_srv = "uv-time" if "uv-time" in active_servers else active_servers[0]
+
+    # 1. Auth enforcement
+    r_no_auth_get = http_request(f"{base_url}/{probe_srv}")
+    assert r_no_auth_get.status == 401, (
+        f"Expected 401 for unauthenticated GET /{probe_srv}, got {r_no_auth_get.status}"
+    )
+    if not skip_oauth:
+        _assert_rfc9728_challenge(r_no_auth_get, f"GET /{probe_srv}")
+
+    r_no_auth_post = http_request(f"{base_url}/skills/list_skills", method="POST", payload={})
+    assert r_no_auth_post.status == 401, (
+        f"Expected 401 for unauthenticated POST /skills/list_skills, got {r_no_auth_post.status}"
+    )
+    r_bad_tok = http_request(
+        f"{base_url}/skills/list_skills",
+        method="POST",
+        headers={"Authorization": "Bearer invalid-token"},
+        payload={},
+    )
+    assert r_bad_tok.status == 401, f"Expected 401 for bad token on REST, got {r_bad_tok.status}"
+    if not skip_oauth and oauth_password:
+        r_oauth_pw = http_request(
+            f"{base_url}/skills/list_skills",
+            method="POST",
+            headers={"Authorization": f"Bearer {oauth_password}"},
+            payload={},
+        )
+        assert r_oauth_pw.status == 401, (
+            f"Expected 401 when using MCP_OAUTH_PASSWORD as Bearer on REST, got {r_oauth_pw.status}"
+        )
+    print("    PASS  REST auth guard (no token, bad token, OAuth password) -> HTTP 401")
+
+    # 2. Discovery endpoints
+    r_skills = http_request(f"{base_url}/skills", headers=auth_headers)
+    assert r_skills.status == 200, f"GET /skills failed: HTTP {r_skills.status} {r_skills.body}"
+    skills_doc = json.loads(r_skills.body)
+    assert skills_doc.get("server") == "skills"
+    skill_names = {s.get("name") for s in skills_doc.get("skills", [])}
+    for expected in ("huji-slurm", "gemini-sound", "twitterapi", "mcpx-logs", "mcpx-rest"):
+        assert expected in skill_names, f"Missing '{expected}' in GET /skills: {skill_names}"
+
+    r_missing_srv = http_request(f"{base_url}/no-such-server", headers=auth_headers)
+    assert r_missing_srv.status == 404, f"Expected 404 for GET /no-such-server, got {r_missing_srv.status}"
+
+    r_probe = http_request(f"{base_url}/{probe_srv}", headers=auth_headers)
+    assert r_probe.status == 200, f"GET /{probe_srv} failed: HTTP {r_probe.status} {r_probe.body}"
+    probe_doc = json.loads(r_probe.body)
+    assert probe_doc.get("healthy") is True and probe_doc.get("tools"), (
+        f"Expected healthy tool list from GET /{probe_srv}, got {probe_doc}"
+    )
+    probe_tool = probe_doc["tools"][0]["name"]
+    print(f"    PASS  REST discovery (GET /skills count={len(skill_names)}, GET /{probe_srv} tools={len(probe_doc['tools'])})")
+
+    # 3. Tool & skill invocations over REST
+    r_ls_skills = http_request(
+        f"{base_url}/skills/list_skills",
+        method="POST",
+        headers=auth_headers,
+        raw_body=b"",
+    )
+    assert r_ls_skills.status == 200, f"POST /skills/list_skills failed: HTTP {r_ls_skills.status} {r_ls_skills.body}"
+    ls_skills_doc = json.loads(r_ls_skills.body)
+    assert ls_skills_doc.get("ok") is True and len(ls_skills_doc["result"].get("skills", [])) >= 5
+
+    r_get_skill = http_request(
+        f"{base_url}/skills/get_skill",
+        method="POST",
+        headers=auth_headers,
+        payload={"name": "mcpx-rest"},
+    )
+    assert r_get_skill.status == 200, f"POST /skills/get_skill failed: HTTP {r_get_skill.status} {r_get_skill.body}"
+    get_skill_doc = json.loads(r_get_skill.body)
+    assert get_skill_doc.get("ok") is True and get_skill_doc["result"].get("name") == "mcpx-rest"
+    print(
+        f"    PASS  POST /skills/* (list_skills={r_ls_skills.elapsed_ms:.1f}ms, "
+        f"get_skill={r_get_skill.elapsed_ms:.1f}ms)"
+    )
+
+    if "uv-time" in active_servers:
+        r_uv = http_request(
+            f"{base_url}/uv-time/get_current_time",
+            method="POST",
+            headers=auth_headers,
+            payload={"timezone": "UTC"},
+        )
+        assert r_uv.status == 200, f"POST /uv-time/get_current_time failed: HTTP {r_uv.status} {r_uv.body}"
+        uv_doc = json.loads(r_uv.body)
+        assert uv_doc.get("ok") is True and "UTC" in json.dumps(uv_doc.get("result")), (
+            f"Unexpected REST uv-time payload: {uv_doc}"
+        )
+        print(f"    PASS  POST /uv-time/get_current_time -> HTTP 200 ({r_uv.elapsed_ms:.1f} ms)")
+
+    if "mcpx-logs" in active_servers:
+        r_logs = http_request(
+            f"{base_url}/mcpx-logs/list_log_sources",
+            method="POST",
+            headers=auth_headers,
+            raw_body=b"",
+        )
+        assert r_logs.status == 200, f"POST /mcpx-logs/list_log_sources failed: HTTP {r_logs.status} {r_logs.body}"
+        logs_doc = json.loads(r_logs.body)
+        assert logs_doc.get("ok") is True and "gateway" in logs_doc.get("result", {}), (
+            f"Unexpected REST mcpx-logs payload: {logs_doc}"
+        )
+        print(f"    PASS  POST /mcpx-logs/list_log_sources (empty body) -> HTTP 200 ({r_logs.elapsed_ms:.1f} ms)")
+
+    if "gemini-sound" in active_servers:
+        r_voices = http_request(
+            f"{base_url}/gemini-sound/gemini_sound_list_voices",
+            method="POST",
+            headers=auth_headers,
+            payload={},
+        )
+        assert r_voices.status == 200, (
+            f"POST /gemini-sound/gemini_sound_list_voices failed: HTTP {r_voices.status} {r_voices.body}"
+        )
+        voices_doc = json.loads(r_voices.body)
+        assert voices_doc.get("ok") is True and "Kore" in voices_doc.get("result", []), (
+            f"Unexpected REST gemini-sound voices: {voices_doc}"
+        )
+        print(f"    PASS  POST /gemini-sound/gemini_sound_list_voices -> HTTP 200 ({r_voices.elapsed_ms:.1f} ms)")
+
+    if "twitterapi" in active_servers:
+        r_tw = http_request(
+            f"{base_url}/twitterapi/get_user",
+            method="POST",
+            headers=auth_headers,
+            payload={"username": "OpenAI"},
+        )
+        assert r_tw.status == 200, f"POST /twitterapi/get_user failed: HTTP {r_tw.status} {r_tw.body}"
+        tw_doc = json.loads(r_tw.body)
+        assert tw_doc.get("ok") is True and str(tw_doc.get("result", {}).get("username", "")).lower() == "openai", (
+            f"Unexpected REST twitterapi get_user payload: {tw_doc}"
+        )
+        print(f"    PASS  POST /twitterapi/get_user -> HTTP 200 ({r_tw.elapsed_ms:.1f} ms)")
+
+    if "huji-slurm" in active_servers:
+        r_hs_disc = http_request(f"{base_url}/huji-slurm", headers=auth_headers)
+        assert r_hs_disc.status == 200, f"GET /huji-slurm failed: HTTP {r_hs_disc.status}"
+        hs_tools = {t.get("name") for t in json.loads(r_hs_disc.body).get("tools", [])}
+        assert {"connection_status", "get_skill"}.issubset(hs_tools), f"Missing huji-slurm REST tools: {hs_tools}"
+
+        r_hs_st = http_request(
+            f"{base_url}/huji-slurm/connection_status",
+            method="POST",
+            headers=auth_headers,
+            payload={},
+        )
+        assert r_hs_st.status == 200, f"POST /huji-slurm/connection_status failed: HTTP {r_hs_st.status}"
+        hs_st_doc = json.loads(r_hs_st.body)
+        assert hs_st_doc.get("ok") is True and hs_st_doc.get("result", {}).get("status") == "down", (
+            f"Unexpected REST huji-slurm connection_status: {hs_st_doc}"
+        )
+
+        r_hs_skill = http_request(
+            f"{base_url}/huji-slurm/get_skill",
+            method="POST",
+            headers=auth_headers,
+            raw_body=b"",
+        )
+        assert r_hs_skill.status == 200, f"POST /huji-slurm/get_skill failed: HTTP {r_hs_skill.status}"
+        hs_skill_doc = json.loads(r_hs_skill.body)
+        assert hs_skill_doc.get("ok") is True and hs_skill_doc.get("result", {}).get("name") == "huji-slurm"
+
+        r_hs_err = http_request(
+            f"{base_url}/huji-slurm/list_jobs",
+            method="POST",
+            headers=auth_headers,
+            payload={},
+        )
+        assert r_hs_err.status == 400, f"Expected 400 for disconnected REST list_jobs, got {r_hs_err.status}"
+        hs_err_doc = json.loads(r_hs_err.body)
+        assert hs_err_doc.get("ok") is False and hs_err_doc.get("isError") is True
+        assert "not connected" in hs_err_doc.get("error", ""), f"Unexpected error text: {hs_err_doc}"
+
+        rest_canary = f"rest-canary-{secrets.token_hex(8)}"
+        r_hs_canary = http_request(
+            f"{base_url}/huji-slurm/set_job_env",
+            method="POST",
+            headers=auth_headers,
+            payload={"env": {"REST_CANARY_KEY": rest_canary}},
+        )
+        assert r_hs_canary.status == 400, f"Expected 400 for disconnected REST set_job_env, got {r_hs_canary.status}"
+        assert rest_canary not in r_hs_canary.body, "Canary secret leaked in REST error response!"
+        if logs_client is not None:
+            for log_source in ("huji-slurm", "mcpx-gateway"):
+                log_res, _ = logs_client.call_tool("get_logs", {"source": log_source, "lines": 100})
+                assert not log_res.get("isError"), f"get_logs({log_source}) failed: {log_res}"
+                log_text = " ".join(str(c.get("text", "")) for c in log_res.get("content", []))
+                assert rest_canary not in log_text, f"REST canary secret leaked in {log_source} logs!"
+        print(
+            f"    PASS  POST /huji-slurm/* (status={r_hs_st.elapsed_ms:.1f}ms, "
+            f"get_skill={r_hs_skill.elapsed_ms:.1f}ms, disconnected 400 & secret hygiene OK)"
+        )
+
+    # 4. Negative routing, method, and JSON validation checks
+    r_bad_tool = http_request(
+        f"{base_url}/{probe_srv}/no_such_tool",
+        method="POST",
+        headers=auth_headers,
+        payload={},
+    )
+    assert r_bad_tool.status == 404, f"Expected 404 for unknown REST tool, got {r_bad_tool.status}"
+    assert json.loads(r_bad_tool.body).get("error") == "tool_not_found"
+
+    r_bad_srv = http_request(
+        f"{base_url}/no-such-server/foo",
+        method="POST",
+        headers=auth_headers,
+        payload={},
+    )
+    assert r_bad_srv.status == 404, f"Expected 404 for unknown REST server, got {r_bad_srv.status}"
+
+    r_get_tool = http_request(f"{base_url}/{probe_srv}/{probe_tool}", headers=auth_headers)
+    assert r_get_tool.status == 405 and r_get_tool.headers.get("allow") == "POST", (
+        f"Expected 405 Allow: POST on GET /{probe_srv}/{probe_tool}, got {r_get_tool.status}"
+    )
+
+    r_post_srv = http_request(
+        f"{base_url}/{probe_srv}",
+        method="POST",
+        headers=auth_headers,
+        payload={},
+    )
+    assert r_post_srv.status == 405 and r_post_srv.headers.get("allow") == "GET", (
+        f"Expected 405 Allow: GET on POST /{probe_srv}, got {r_post_srv.status}"
+    )
+
+    r_bad_json = http_request(
+        f"{base_url}/{probe_srv}/{probe_tool}",
+        method="POST",
+        headers={**auth_headers, "Content-Type": "application/json"},
+        raw_body=b"{bad",
+    )
+    assert r_bad_json.status == 400 and json.loads(r_bad_json.body).get("error") == "invalid_json", (
+        f"Expected 400 invalid_json, got {r_bad_json.status} {r_bad_json.body}"
+    )
+
+    r_non_obj = http_request(
+        f"{base_url}/{probe_srv}/{probe_tool}",
+        method="POST",
+        headers={**auth_headers, "Content-Type": "application/json"},
+        raw_body=b"[1,2]",
+    )
+    assert r_non_obj.status == 400 and json.loads(r_non_obj.body).get("error") == "invalid_arguments", (
+        f"Expected 400 invalid_arguments, got {r_non_obj.status} {r_non_obj.body}"
+    )
+    print("    PASS  REST error contracts (404 unknown server/tool, 405 Allow, 400 JSON checks)")
+
+
 def run_profiling(
     base_url: str,
     token: str,
@@ -1069,10 +1645,11 @@ def run_profiling(
         else None
     )
     uv_prof = ProfileSummary("POST /uv-time/mcp tools/call (uvx stdio)") if uv_client else None
+    rest_uv_prof = ProfileSummary("POST /uv-time/get_current_time (REST)") if uv_client else None
     ops_prof = ProfileSummary("POST /groups/ops/mcp tools/call (group)") if ops_client else None
     c7_prof = ProfileSummary("POST /context7/mcp tools/list (remote proxy)") if c7_client else None
     logs_prof = ProfileSummary("POST /mcpx-logs/mcp tools/call (list_log_sources)") if logs_client else None
-    for prof in (unified_prof, uv_prof, ops_prof, c7_prof, logs_prof):
+    for prof in (unified_prof, uv_prof, rest_uv_prof, ops_prof, c7_prof, logs_prof):
         if prof is not None:
             summaries.append(prof)
 
@@ -1091,6 +1668,16 @@ def run_profiling(
         if uv_client and uv_prof:
             _, uv_ms = uv_client.call_tool("get_current_time", {"timezone": "UTC"})
             uv_prof.samples_ms.append(uv_ms)
+
+        if uv_client and rest_uv_prof:
+            r_rest = http_request(
+                f"{base_url}/uv-time/get_current_time",
+                method="POST",
+                headers=auth_headers,
+                payload={"timezone": "UTC"},
+            )
+            assert r_rest.status == 200
+            rest_uv_prof.samples_ms.append(r_rest.elapsed_ms)
 
         if ops_client and ops_prof:
             _, ops_ms = ops_client.call_tool("uv-time__get_current_time", {"timezone": "UTC"})
@@ -1117,7 +1704,12 @@ def run_profiling(
     )
     budget_parts = [f"health p95 {health_prof.p95_ms:.1f}ms <= {max_p95_health_ms:.0f}ms"]
 
-    for label, prof in (("unified", unified_prof), ("uv-time", uv_prof), ("ops-group", ops_prof)):
+    for label, prof in (
+        ("unified", unified_prof),
+        ("uv-time", uv_prof),
+        ("rest-uv-time", rest_uv_prof),
+        ("ops-group", ops_prof),
+    ):
         if prof is not None:
             assert prof.p95_ms <= max_p95_uv_ms, (
                 f"{label} p95 latency {prof.p95_ms:.1f}ms exceeded budget {max_p95_uv_ms:.1f}ms"
@@ -1147,12 +1739,22 @@ def main() -> int:
     parser.add_argument(
         "--token",
         default=os.environ.get("MCP_BEARER_TOKEN", ""),
-        help="Gateway Bearer token (default: $MCP_BEARER_TOKEN)",
+        help="Static Gateway Bearer token (default: $MCP_BEARER_TOKEN)",
     )
     parser.add_argument(
         "--oauth-password",
         default=os.environ.get("MCP_OAUTH_PASSWORD", ""),
-        help="OAuth consent password (default: $MCP_OAUTH_PASSWORD or --token)",
+        help="OAuth 2.1 consent password, distinct from --token (default: $MCP_OAUTH_PASSWORD)",
+    )
+    parser.add_argument(
+        "--oauth-client-id",
+        default=os.environ.get("MCP_OAUTH_CLIENT_ID", ""),
+        help="Optional pre-registered OAuth client_id (default: $MCP_OAUTH_CLIENT_ID)",
+    )
+    parser.add_argument(
+        "--oauth-client-secret",
+        default=os.environ.get("MCP_OAUTH_CLIENT_SECRET", ""),
+        help="Optional pre-registered OAuth client_secret (default: $MCP_OAUTH_CLIENT_SECRET)",
     )
     parser.add_argument(
         "--servers",
@@ -1197,6 +1799,12 @@ def main() -> int:
     if not base_url or not args.token:
         parser.error("Provide --base-url (or MCP_SUBDOMAIN / DOMAIN) and --token (or MCP_BEARER_TOKEN).")
 
+    if not args.skip_oauth:
+        if not args.oauth_password:
+            parser.error("Provide --oauth-password (or $MCP_OAUTH_PASSWORD) when OAuth checks are enabled.")
+        if args.oauth_password == args.token:
+            parser.error("--oauth-password ($MCP_OAUTH_PASSWORD) must differ from --token ($MCP_BEARER_TOKEN).")
+
     servers = _parse_csv(args.servers) if args.servers else discover_enabled_servers()
     skip_servers = set(_parse_csv(args.skip_servers))
     active_servers = [s for s in servers if s not in skip_servers]
@@ -1214,20 +1822,27 @@ def main() -> int:
 
     probe_server = "uv-time" if "uv-time" in active_servers else active_servers[0]
     probe_group = "ops" if "ops" in active_groups else (active_groups[0] if active_groups else None)
+    probe_rest_path = "/uv-time/get_current_time" if "uv-time" in active_servers else "/skills/list_skills"
 
     run_security_and_health_checks(
         base_url,
         args.token,
+        oauth_password=args.oauth_password,
         probe_server=probe_server,
         probe_group=probe_group,
+        probe_rest_path=probe_rest_path,
         skip_oauth=args.skip_oauth,
     )
     if not args.skip_oauth:
         run_oauth_e2e(
             base_url,
-            consent_password=(args.oauth_password or args.token),
+            bearer_token=args.token,
+            consent_password=args.oauth_password,
             probe_server=probe_server,
             probe_group=probe_group,
+            active_servers=active_servers,
+            oauth_client_id=args.oauth_client_id.strip(),
+            oauth_client_secret=args.oauth_client_secret.strip(),
         )
 
     uv_client: Optional[McpStreamableClient] = None
@@ -1258,6 +1873,21 @@ def main() -> int:
             ops_client = run_ops_group_e2e(base_url, args.token)
         else:
             run_generic_group_e2e(base_url, args.token, group)
+
+    run_skills_e2e(
+        base_url,
+        args.token,
+        active_servers=active_servers,
+        active_groups=active_groups,
+    )
+    run_rest_e2e(
+        base_url,
+        args.token,
+        oauth_password=args.oauth_password,
+        active_servers=active_servers,
+        logs_client=logs_client,
+        skip_oauth=args.skip_oauth,
+    )
 
     summaries = run_profiling(
         base_url,

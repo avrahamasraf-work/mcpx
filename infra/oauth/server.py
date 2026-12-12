@@ -202,7 +202,12 @@ class OAuthConfig:
         if not self.bearer_token:
             raise RuntimeError("MCP_BEARER_TOKEN must be set")
 
-        self.consent_password = (os.environ.get("MCP_OAUTH_PASSWORD") or "").strip() or self.bearer_token
+        self.consent_password = (os.environ.get("MCP_OAUTH_PASSWORD") or "").strip()
+        if not self.consent_password:
+            raise RuntimeError("MCP_OAUTH_PASSWORD must be set and distinct from MCP_BEARER_TOKEN")
+        if _safe_equals(self.consent_password, self.bearer_token):
+            raise RuntimeError("MCP_OAUTH_PASSWORD must be different from MCP_BEARER_TOKEN")
+
         self.static_client_id = (os.environ.get("MCP_OAUTH_CLIENT_ID") or "").strip()
         self.static_client_secret = (os.environ.get("MCP_OAUTH_CLIENT_SECRET") or "").strip()
 
@@ -212,7 +217,7 @@ class OAuthConfig:
         )
 
         explicit_key = (os.environ.get("MCP_OAUTH_SIGNING_KEY") or "").strip()
-        key_seed = explicit_key if explicit_key else f"mcpx-oauth-jwt-v1:{self.bearer_token}"
+        key_seed = explicit_key if explicit_key else f"mcpx-oauth-jwt-v1:{self.consent_password}"
         self.signing_key = hashlib.sha256(key_seed.encode("utf-8")).digest()
 
         self.db_path = Path((os.environ.get("MCP_OAUTH_DB_PATH") or "").strip() or DEFAULT_DB_PATH)
@@ -639,7 +644,7 @@ def _render_consent_page(
       <input type="hidden" name="resource" value="{html.escape(resource)}" />
       <input type="hidden" name="code_challenge" value="{html.escape(code_challenge)}" />
       <input type="hidden" name="code_challenge_method" value="{html.escape(code_challenge_method)}" />
-      <label for="password">Gateway Token / Password</label>
+      <label for="password">OAuth 2.1 Password</label>
       <input id="password" name="password" type="password" autocomplete="current-password" required autofocus />
       <div class="actions">
         <button type="submit" name="action" value="deny" class="deny" formnovalidate>Deny</button>
@@ -1028,7 +1033,7 @@ def _make_handler(service: OAuthService, rate_limiter: RateLimiter) -> type[Base
                     code_challenge=params["code_challenge"],
                     code_challenge_method=params["code_challenge_method"],
                     csrf_token=csrf_token,
-                    error_message="Invalid gateway token or password.",
+                    error_message="Invalid OAuth 2.1 password.",
                 )
                 self._send_html(HTTPStatus.UNAUTHORIZED, page)
                 return
