@@ -5,15 +5,15 @@
 #   "google-genai>=1.0.0",
 #   "google-auth>=2.29.0",
 #   "httpx>=0.27.0",
+#   "lameenc>=1.7.0",
 # ]
 # ///
 """MCPX stdio MCP server for generating speech/audio via the Google Gemini API.
 
 Launched by mcpx-gateway via `uv run --script /servers/gemini-sound/server.py` and
-exposed behind Caddy HTTPS + Bearer auth at `/gemini-sound/mcp`. Uses
-GEMINI_TOKEN from the gateway environment, optionally saves generated WAV audio
-to Google Drive with a public link, and logs to
-`<MCPX_LOG_DIR>/servers/gemini-sound.log` plus stderr.
+exposed behind Caddy HTTPS + Bearer auth at `/gemini-sound/mcp`. Uses GEMINI_TOKEN
+from the gateway environment, returns MP3 audio by default (with optional WAV
+output) and optional Google Drive upload, and logs to `<MCPX_LOG_DIR>/servers/gemini-sound.log`.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ from pathlib import Path
 import re
 import secrets
 import sys
-from typing import Any
+from typing import Any, Literal
 import wave
 
 import httpx
@@ -46,6 +46,16 @@ DEFAULT_MODEL = (
 )
 DEFAULT_VOICE = "Kore"
 DEFAULT_PCM_RATE = 24000
+DEFAULT_OUTPUT_FORMAT: Literal["mp3", "wav"] = "mp3"
+SUPPORTED_OUTPUT_FORMATS: tuple[str, ...] = ("mp3", "wav")
+DEFAULT_MP3_BITRATE_KBPS = 128
+DEFAULT_MP3_QUALITY = 2
+MIME_EXTENSIONS: dict[str, str] = {
+    "audio/mpeg": ".mp3",
+    "audio/mp3": ".mp3",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+}
 LOG_MAX_BYTES = 5 * 1024 * 1024
 LOG_BACKUP_COUNT = 3
 
@@ -152,13 +162,32 @@ def _parse_sample_rate(mime_type: str) -> int:
     return DEFAULT_PCM_RATE
 
 
+def _base_mime(mime_type: str) -> str:
+    return mime_type.strip().lower().split(";", 1)[0].strip()
+
+
+def _is_wav(mime_type: str, audio_bytes: bytes) -> bool:
+    if len(audio_bytes) >= 12 and audio_bytes[:4] == b"RIFF" and audio_bytes[8:12] == b"WAVE":
+        return True
+    return _base_mime(mime_type) in ("audio/wav", "audio/x-wav")
+
+
+def _is_mp3(mime_type: str, audio_bytes: bytes) -> bool:
+    base_mime = _base_mime(mime_type)
+    if base_mime in ("audio/mpeg", "audio/mp3"):
+        return True
+    # Only sniff ID3 container header when untyped; 0xFF 0xE0 also matches valid 16-bit PCM samples.
+    return not base_mime and audio_bytes[:3] == b"ID3"
+
+
 def _is_raw_pcm(mime_type: str, audio_bytes: bytes) -> bool:
     if len(audio_bytes) >= 12 and audio_bytes[:4] == b"RIFF" and audio_bytes[8:12] == b"WAVE":
         return False
-    normalized = mime_type.strip().lower()
-    if not normalized:
+    if _is_mp3(mime_type, audio_bytes):
+        return False
+    base_mime = _base_mime(mime_type)
+    if not base_mime:
         return True
-    base_mime = normalized.split(";", 1)[0].strip()
     return base_mime in ("audio/l16", "audio/pcm", "audio/raw") or "pcm" in base_mime
 
 
@@ -170,6 +199,81 @@ def _wrap_pcm_as_wav(pcm_bytes: bytes, sample_rate: int) -> bytes:
         wav_file.setframerate(sample_rate)
         wav_file.writeframes(pcm_bytes)
     return buffer.getvalue()
+
+
+def _extract_pcm_from_wav(wav_bytes: bytes) -> tuple[bytes, int, int]:
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wav_file:
+            channels = wav_file.getnchannels()
+            sample_width = wav_file.getsampwidth()
+            sample_rate = wav_file.getframerate()
+            pcm_bytes = wav_file.readframes(wav_file.getnframes())
+    except (wave.Error, EOFError) as exc:
+        raise ToolError(f"Invalid WAV audio payload from Gemini: {exc}") from exc
+
+    if sample_width != 2:
+        raise ToolError(f"Unsupported WAV sample width for MP3 encoding: {sample_width * 8}-bit")
+    if channels not in (1, 2):
+        raise ToolError(f"Unsupported WAV channel count for MP3 encoding: {channels}")
+    if sample_rate <= 0:
+        raise ToolError(f"Invalid WAV sample rate: {sample_rate}")
+    if not pcm_bytes:
+        raise ToolError("Gemini returned an empty WAV audio payload.")
+    return pcm_bytes, sample_rate, channels
+
+
+def _encode_pcm_as_mp3(pcm_bytes: bytes, sample_rate: int, channels: int = 1) -> bytes:
+    import lameenc
+
+    if channels not in (1, 2):
+        raise ToolError(f"Unsupported channel count for MP3 encoding: {channels}")
+
+    frame_bytes = channels * 2
+    aligned_len = len(pcm_bytes) - (len(pcm_bytes) % frame_bytes)
+    if aligned_len <= 0:
+        raise ToolError("Cannot encode empty PCM audio as MP3.")
+
+    encoder = lameenc.Encoder()
+    encoder.silence()
+    encoder.set_bit_rate(DEFAULT_MP3_BITRATE_KBPS)
+    encoder.set_in_sample_rate(sample_rate)
+    encoder.set_channels(channels)
+    encoder.set_quality(DEFAULT_MP3_QUALITY)
+
+    mp3_bytes = bytes(encoder.encode(pcm_bytes[:aligned_len]) + encoder.flush())
+    if not mp3_bytes:
+        raise ToolError("MP3 encoder produced empty output.")
+    return mp3_bytes
+
+
+async def _convert_audio(
+    raw_bytes: bytes,
+    mime_type: str,
+    output_format: str,
+) -> tuple[bytes, str]:
+    if output_format == "mp3":
+        if _is_mp3(mime_type, raw_bytes):
+            return raw_bytes, "audio/mpeg"
+        if _is_raw_pcm(mime_type, raw_bytes):
+            pcm_bytes, sample_rate, channels = raw_bytes, _parse_sample_rate(mime_type), 1
+        elif _is_wav(mime_type, raw_bytes):
+            pcm_bytes, sample_rate, channels = _extract_pcm_from_wav(raw_bytes)
+        else:
+            raise ToolError(f"Cannot convert Gemini audio ({mime_type or 'unknown'}) to MP3.")
+        mp3_bytes = await asyncio.to_thread(_encode_pcm_as_mp3, pcm_bytes, sample_rate, channels)
+        return mp3_bytes, "audio/mpeg"
+
+    if output_format == "wav":
+        if _is_raw_pcm(mime_type, raw_bytes):
+            return _wrap_pcm_as_wav(raw_bytes, _parse_sample_rate(mime_type)), "audio/wav"
+        if _is_wav(mime_type, raw_bytes):
+            return raw_bytes, "audio/wav"
+        raise ToolError(f"Cannot convert Gemini audio ({mime_type or 'unknown'}) to WAV.")
+
+    raise ToolError(
+        f"Unsupported output_format {output_format!r}. "
+        f"Choose one of: {', '.join(SUPPORTED_OUTPUT_FORMATS)}."
+    )
 
 
 def _drive_credential_spec() -> tuple[str, str, str, str]:
@@ -241,7 +345,8 @@ async def _get_drive_access_token() -> str:
 
 
 def _build_drive_filename(drive_filename: str | None, mime_type: str) -> str:
-    ext = ".wav" if mime_type == "audio/wav" else (mimetypes.guess_extension(mime_type) or ".wav")
+    base_mime = _base_mime(mime_type)
+    ext = MIME_EXTENSIONS.get(base_mime) or mimetypes.guess_extension(base_mime) or ".mp3"
     cleaned = (drive_filename or "").strip()
     if cleaned:
         cleaned = Path(cleaned).name
@@ -347,19 +452,21 @@ async def gemini_generate_sound(
     text: str,
     voice: str = DEFAULT_VOICE,
     model: str | None = None,
+    output_format: Literal["mp3", "wav"] = DEFAULT_OUTPUT_FORMAT,
     save_to_drive: bool = False,
     drive_filename: str | None = None,
     drive_folder_id: str | None = None,
     share_public: bool = True,
 ) -> list[mcp_types.AudioContent | mcp_types.TextContent]:
-    """Generate spoken audio from text using Google Gemini and return playable WAV audio.
+    """Generate spoken audio from text using Google Gemini and return playable MP3 (default) or WAV audio.
 
     Args:
         text: The text prompt or script to synthesize into audio.
         voice: Gemini prebuilt voice name (defaults to Kore).
         model: Optional Gemini TTS model name (defaults to GEMINI_SOUND_MODEL or gemini-3.8-flash-tts).
+        output_format: Output audio format: 'mp3' (default, audio/mpeg) or 'wav' (audio/wav).
         save_to_drive: If true, upload the generated audio to Google Drive and return the link alongside the audio.
-        drive_filename: Optional filename for the Google Drive file (defaults to timestamped gemini-sound-*.wav).
+        drive_filename: Optional filename for the Google Drive file (defaults to timestamped gemini-sound-*.mp3 or .wav).
         drive_folder_id: Optional Google Drive folder ID (defaults to GOOGLE_DRIVE_FOLDER_ID env var or Drive root).
         share_public: When save_to_drive is true, grant anyone-with-link read access (defaults to true).
     """
@@ -367,11 +474,18 @@ async def gemini_generate_sound(
 
     chosen_model = (model or "").strip() or DEFAULT_MODEL
     chosen_voice = (voice or "").strip() or DEFAULT_VOICE
+    chosen_format = (output_format or "").strip().lower() or DEFAULT_OUTPUT_FORMAT
+    if chosen_format not in SUPPORTED_OUTPUT_FORMATS:
+        raise ToolError(
+            f"Unsupported output_format {output_format!r}. "
+            f"Choose one of: {', '.join(SUPPORTED_OUTPUT_FORMATS)}."
+        )
 
     logger.info(
-        "Generating sound model=%s voice=%s text_len=%d save_to_drive=%s",
+        "Generating sound model=%s voice=%s output_format=%s text_len=%d save_to_drive=%s",
         chosen_model,
         chosen_voice,
+        chosen_format,
         len(text),
         save_to_drive,
     )
@@ -396,30 +510,36 @@ async def gemini_generate_sound(
         )
 
         raw_bytes, mime_type = _extract_audio_from_response(response)
-        if _is_raw_pcm(mime_type, raw_bytes):
-            wav_bytes = _wrap_pcm_as_wav(raw_bytes, _parse_sample_rate(mime_type))
-            output_mime = "audio/wav"
-        else:
-            wav_bytes = raw_bytes
-            base_mime = mime_type.split(";", 1)[0].strip().lower()
-            output_mime = "audio/wav" if base_mime in ("", "audio/wav", "audio/x-wav") else base_mime
+        audio_bytes, output_mime = await _convert_audio(raw_bytes, mime_type, chosen_format)
     except ToolError as exc:
-        logger.warning("Failed generating sound model=%s voice=%s: %s", chosen_model, chosen_voice, exc)
+        logger.warning(
+            "Failed generating sound model=%s voice=%s output_format=%s: %s",
+            chosen_model,
+            chosen_voice,
+            chosen_format,
+            exc,
+        )
         raise
     except Exception as exc:
-        logger.exception("Failed generating sound model=%s voice=%s", chosen_model, chosen_voice)
+        logger.exception(
+            "Failed generating sound model=%s voice=%s output_format=%s",
+            chosen_model,
+            chosen_voice,
+            chosen_format,
+        )
         raise ToolError(f"Gemini TTS generation failed: {exc}") from exc
 
     logger.info(
-        "Generated sound model=%s voice=%s input_mime=%s output_mime=%s bytes=%d",
+        "Generated sound model=%s voice=%s output_format=%s input_mime=%s output_mime=%s bytes=%d",
         chosen_model,
         chosen_voice,
+        chosen_format,
         mime_type or "unknown",
         output_mime,
-        len(wav_bytes),
+        len(audio_bytes),
     )
 
-    encoded_audio = base64.b64encode(wav_bytes).decode("ascii")
+    encoded_audio = base64.b64encode(audio_bytes).decode("ascii")
     results: list[mcp_types.AudioContent | mcp_types.TextContent] = [
         mcp_types.AudioContent(
             type="audio",
@@ -431,7 +551,7 @@ async def gemini_generate_sound(
     if save_to_drive:
         try:
             drive_result = await _upload_to_google_drive(
-                audio_bytes=wav_bytes,
+                audio_bytes=audio_bytes,
                 mime_type=output_mime,
                 drive_filename=drive_filename,
                 drive_folder_id=drive_folder_id,

@@ -42,7 +42,7 @@ This repository manages a remote, HTTPS-protected Model Context Protocol (MCP) g
 - `infra/groups/<name>.json` — Per-group tool allow-list definitions under `"groups"` (`ops.json`), mapping each group name to `description` and `servers` (`{ "<server>": "*" | ["<tool>", ...] }`).
 - `infra/.env.example` — Non-secret environment variable template.
 - `servers/mcp-code-standards.md` — Coding, async, `ToolError`, logging, and secret-hygiene standard for all repo-hosted MCP servers under `servers/`.
-- `servers/gemini-sound/` — Self-contained Python `uv` MCP server for Gemini text-to-speech (`gemini_generate_sound` returning WAV `AudioContent` with optional Google Drive upload & public link sharing, default model `gemini-3.8-flash-tts`, and `gemini_sound_list_voices`).
+- `servers/gemini-sound/` — Self-contained Python `uv` MCP server for Gemini text-to-speech (`gemini_generate_sound` returning MP3 (default) or WAV `AudioContent` with optional Google Drive upload & public link sharing, default model `gemini-3.8-flash-tts`, and `gemini_sound_list_voices`).
 - `servers/mcpx-logs/` — Self-contained Python `uv` MCP server exposing `list_log_sources` and `get_logs(source, lines, search)` over `/var/log/mcpx`.
 - `servers/twitterapi/` — Self-contained Python `uv` MCP server for TwitterAPI.io (`search_users`, `get_user`, `get_user_tweets`, `search_tweets`, `get_tweet_replies`, `get_tweet_thread`) using `TWITTERAPI_API_KEY`.
 - `servers/huji-slurm/` — Self-contained Python `uv` MCP server for HUJI CS Slurm (`phoenix`) over persistent two-hop SSH (`bava.cs.huji.ac.il` OTP → `phoenix-gw.cs.huji.ac.il` password), with TOFU host-key pinning, atomic cluster-side secret job env (`$HOME/.config/huji-slurm/job.env`), and 10 tools (`connect`, `connection_status`, `disconnect`, `set_job_env`, `submit_job`, `job_status`, `list_jobs`, `cancel_job`, `read_file`, `cluster_info`).
@@ -103,7 +103,7 @@ Pause after this step if DNS is not yet pointed: update the `A` record for `${MC
 ```bash
 MCPS_ENV_FILE="$WORK_TMP/mcpx.mcps.env" bash scripts/mcp-servers.sh deploy
 ```
-To also run a live `gemini_generate_sound` WAV verification during E2E checks:
+To also run a live `gemini_generate_sound` MP3 verification during E2E checks:
 ```bash
 MCPS_ENV_FILE="$WORK_TMP/mcpx.mcps.env" E2E_EXTRA_ARGS="--call-gemini-sound" bash scripts/mcp-servers.sh deploy
 ```

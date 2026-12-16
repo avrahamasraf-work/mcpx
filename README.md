@@ -44,7 +44,7 @@ MCPX is a self-hosted, HTTPS-protected Model Context Protocol (MCP) gateway runn
 | :--- | :--- | :--- |
 | `context7` | Remote Streamable HTTP | Up-to-date library documentation (`resolve-library-id`, `query-docs`) |
 | `uv-time` | `uvx` stdio | Current time & timezone conversion (`get_current_time`, `convert_time`) |
-| `gemini-sound` | Local `uv` stdio | Gemini text-to-speech WAV audio generation (`gemini_generate_sound` with optional Google Drive upload & public link, `gemini_sound_list_voices`; default model `gemini-3.8-flash-tts`) |
+| `gemini-sound` | Local `uv` stdio | Gemini text-to-speech MP3 (default) / WAV audio generation (`gemini_generate_sound` with optional Google Drive upload & public link, `gemini_sound_list_voices`; default model `gemini-3.8-flash-tts`) |
 | `mcpx-logs` | Local `uv` stdio | Gateway & server log inspection (`list_log_sources`, `get_logs`) |
 | `twitterapi` | Local `uv` stdio | X (Twitter) read-only data via TwitterAPI.io (`search_users`, `get_user`, `get_user_tweets`, `search_tweets`, `get_tweet_replies`, `get_tweet_thread`) |
 | `huji-slurm` | Local `uv` stdio | HUJI CS Slurm (`phoenix`) job submission & monitoring over persistent 2-hop SSH (`connect`, `connection_status`, `disconnect`, `set_job_env`, `submit_job`, `job_status`, `list_jobs`, `cancel_job`, `read_file`, `cluster_info`) |

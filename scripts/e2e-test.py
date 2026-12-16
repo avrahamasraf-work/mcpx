@@ -883,6 +883,16 @@ def run_gemini_sound_e2e(base_url: str, token: str, call_generate: bool) -> McpS
         assert drive_param in props, (
             f"Expected {drive_param!r} in gemini_generate_sound inputSchema, got {sorted(props)}"
         )
+    assert "output_format" in props, (
+        f"Expected 'output_format' in gemini_generate_sound inputSchema, got {sorted(props)}"
+    )
+    fmt_schema = props["output_format"]
+    assert fmt_schema.get("default") == "mp3", (
+        f"Expected output_format default 'mp3', got: {fmt_schema}"
+    )
+    assert {"mp3", "wav"}.issubset(set(fmt_schema.get("enum") or [])), (
+        f"Expected output_format enum containing mp3 and wav, got: {fmt_schema}"
+    )
 
     if call_generate:
         if "text" in props:
@@ -901,17 +911,25 @@ def run_gemini_sound_e2e(base_url: str, token: str, call_generate: bool) -> McpS
 
         audio = audio_items[0]
         mime = str(audio.get("mimeType", ""))
-        assert mime.startswith("audio/wav"), f"Expected audio/wav mimeType, got: {mime!r}"
+        assert mime == "audio/mpeg", f"Expected audio/mpeg mimeType, got: {mime!r}"
         raw_b64 = audio.get("data", "")
         assert isinstance(raw_b64, str) and raw_b64, "AudioContent data is empty"
-        wav_bytes = base64.b64decode(raw_b64)
-        assert len(wav_bytes) >= 44 and wav_bytes[:4] == b"RIFF" and wav_bytes[8:12] == b"WAVE", (
-            f"Decoded audio is not a valid WAV file (len={len(wav_bytes)}, header={wav_bytes[:12]!r})"
+        mp3_bytes = base64.b64decode(raw_b64)
+        is_valid_mp3 = len(mp3_bytes) >= 128 and (
+            mp3_bytes[:3] == b"ID3"
+            or (
+                mp3_bytes[0] == 0xFF
+                and (mp3_bytes[1] & 0xE0) == 0xE0
+                and ((mp3_bytes[1] >> 1) & 0x03) == 1
+            )
+        )
+        assert is_valid_mp3, (
+            f"Decoded audio is not a valid MP3 file (len={len(mp3_bytes)}, header={mp3_bytes[:12]!r})"
         )
         print(
             f"    PASS  gemini-sound initialize={init_ms:.1f}ms tools/list={list_ms:.1f}ms "
             f"list_voices={voices_ms:.1f}ms gemini_generate_sound={gen_ms:.1f}ms "
-            f"wav_bytes={len(wav_bytes)} mime={mime}"
+            f"mp3_bytes={len(mp3_bytes)} mime={mime}"
         )
     else:
         print(
@@ -1784,7 +1802,7 @@ def main() -> int:
     parser.add_argument(
         "--call-gemini-sound",
         action="store_true",
-        help="Invoke gemini_generate_sound and verify valid WAV AudioContent (uses Gemini API)",
+        help="Invoke gemini_generate_sound and verify valid MP3 AudioContent (uses Gemini API)",
     )
     parser.add_argument("--iterations", type=int, default=5, help="Warm profiling iterations per operation")
     parser.add_argument("--max-p95-health-ms", type=float, default=1500.0, help="p95 budget for /_healthz (ms)")
