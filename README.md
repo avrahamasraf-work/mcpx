@@ -236,3 +236,14 @@ curl -sS -X POST \
   -d '{"name":"huji-slurm"}' \
   "https://mcpx.duckdns.org/skills/get_skill"
 ```
+
+---
+
+## Standalone Modal MCP Server: Dust 3D (`modal/dust_3d/`)
+
+`modal/dust_3d/` deploys a separate serverless **Dust 3D** MCP server on **Modal** (`Sandflow/dust-research-v1-9b`, CC BY-NC 4.0) that turns 1–4 images or a text description into an editable Sand3D Python program plus a downloadable GLB/OBJ/STL/USDA file:
+
+- **Deploy:** `bash modal/dust_3d/deploy.sh` (loads `MODAL_TOKEN_ID` `ak-...`, `MODAL_TOKEN_SECRET` `as-...`, and optional `HF_TOKEN` from `ENV_FILE`, defaulting to `/home/avreymi/mcpx/env/mcpx.mcps.env`; creates Modal Secrets `hf-token` and `dust-3d-signing`).
+- **Live E2E verification:** `uvx --from modal --with httpx python modal/dust_3d/e2e_test.py` (verifies weight caching, Proxy Auth, `run_sand3d`, sandbox enforcement, `generate_3d` text + image, and daily cleanup).
+- **Scale-to-zero & isolation:** `DustModel` runs offline on `L40S` (`min_containers=0`, `max_containers=1`, `scaledown_window=60`, zero secrets); `run_sand3d` executes untrusted code in an ephemeral `modal.Sandbox` with `block_network=True`, zero secrets, and vendored Apache-2.0 Sandflow policy/audit guards.
+- **Client connection (Modal Proxy Auth):** pass either `Modal-Key: <MODAL_KEY>` + `Modal-Secret: <MODAL_SECRET>` headers or `Authorization: Bearer <MODAL_KEY>.<MODAL_SECRET>` (`wk-...` / `ws-...`) to the deployed `dust-3d-mcp` URL (`/mcp`). Download links (`glb_url`) are served from `dust-3d-files` with expiring HMAC-SHA256 signatures.
