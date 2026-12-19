@@ -62,8 +62,8 @@ signing_secret = modal.Secret.from_name("dust-3d-signing")
 
 sync_image = (
     modal.Image.debian_slim(python_version="3.12")
-    .uv_pip_install("huggingface-hub[hf_transfer]>=0.30.0")
-    .env({"HF_HUB_ENABLE_HF_TRANSFER": "1"})
+    .uv_pip_install("huggingface-hub>=0.30.0")
+    .env({"HF_XET_HIGH_PERFORMANCE": "1"})
 )
 
 vllm_image = (
