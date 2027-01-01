@@ -33,6 +33,7 @@ services:
       - npm-cache:/root/.npm
       - mcpx-logs:/var/log/mcpx
       - ssh-known-hosts:/var/lib/mcpx-ssh
+      - telegram-data:/var/lib/mcpx-telegram
     expose:
       - "9000"
     healthcheck:
@@ -122,6 +123,7 @@ volumes:
   npm-cache:
   mcpx-logs:
   ssh-known-hosts:
+  telegram-data:
 
 networks:
   mcp-net:

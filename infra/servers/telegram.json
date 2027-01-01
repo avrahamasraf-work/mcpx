@@ -1,0 +1,24 @@
+{
+  "servers": {
+    "telegram": {
+      "enabled": true,
+      "command": "uv",
+      "args": [
+        "run",
+        "--script",
+        "/servers/telegram/server.py"
+      ],
+      "env": {
+        "TELEGRAM_API_ID": "${TELEGRAM_API_ID}",
+        "TELEGRAM_API_HASH": "${TELEGRAM_API_HASH}",
+        "TELEGRAM_SESSION_STRING": "${TELEGRAM_SESSION_STRING}",
+        "TELEGRAM_INCLUDE_DMS": "${TELEGRAM_INCLUDE_DMS}",
+        "TELEGRAM_PROXY_URL": "${TELEGRAM_PROXY_URL}",
+        "TELEGRAM_DATA_DIR": "/var/lib/mcpx-telegram",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "MCPX_LOG_DIR": "/var/log/mcpx"
+      },
+      "timeout": 120
+    }
+  }
+}

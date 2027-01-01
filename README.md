@@ -18,7 +18,7 @@ MCPX is a self-hosted, HTTPS-protected Model Context Protocol (MCP) gateway runn
    (OAuth 2.1 + PKCE + DCR)        mcpx-gateway (:9000, MCP + REST + skills/)
                                    ┌──────────┼──────────┬────────────┬──────────┬────────────┐
                                    ▼          ▼          ▼            ▼          ▼            ▼
-                               context7    uv-time  gemini-sound  mcpx-logs  twitterapi  huji-slurm
+                               context7    uv-time  gemini-sound  mcpx-logs  twitterapi  huji-slurm  telegram
                              (remote HTTP)(uvx stdio)(uv stdio)   (uv stdio) (uv stdio)  (uv stdio)
                                                          │            │          │            │
                                                          └────────► /var/log/mcpx ◄───────────┘
@@ -47,6 +47,7 @@ MCPX is a self-hosted, HTTPS-protected Model Context Protocol (MCP) gateway runn
 | `gemini-sound` | Local `uv` stdio | Gemini text-to-speech MP3 (default) / WAV audio generation (`gemini_generate_sound` with optional Google Drive upload & public link, `gemini_sound_list_voices`; default model `gemini-3.8-flash-tts`) |
 | `mcpx-logs` | Local `uv` stdio | Gateway & server log inspection (`list_log_sources`, `get_logs`) |
 | `twitterapi` | Local `uv` stdio | X (Twitter) read-only data via TwitterAPI.io (`search_users`, `get_user`, `get_user_tweets`, `search_tweets`, `get_tweet_replies`, `get_tweet_thread`) |
+| `telegram` | Local `uv` stdio | Read-only Telegram research: public channels via `t.me/s/`, plus joined chats when `TELEGRAM_*` MTProto credentials are set (12 tools) |
 | `huji-slurm` | Local `uv` stdio | HUJI CS Slurm (`phoenix`) job submission & monitoring over persistent 2-hop SSH (`connect`, `connection_status`, `disconnect`, `set_job_env`, `submit_job`, `job_status`, `list_jobs`, `cancel_job`, `read_file`, `cluster_info`) |
 
 ---
@@ -93,7 +94,7 @@ Every file is the single source of truth for its entry—toggle `"enabled": true
 
 ### 2. Built-in Skills (`skills/`)
 
-MCPX includes a repo-managed `skills/` directory (`huji-slurm`, `gemini-sound`, `twitterapi`, `mcpx-logs`, `mcpx-rest`) mounted read-only into `mcpx-gateway` at `/skills`:
+MCPX includes a repo-managed `skills/` directory (`huji-slurm`, `gemini-sound`, `twitterapi`, `mcpx-logs`, `mcpx-rest`, `telegram`) mounted read-only into `mcpx-gateway` at `/skills`:
 
 - **Per-server MCP (`/<server>/mcp`):** servers with matching skills expose `get_skill` (optional `name` and `file` args), list `skill://<name>/SKILL.md` under `resources/list`, and advertise `get_skill` in `initialize` `instructions`.
 - **Unified MCP (`/mcp`):** exposes `skills__list_skills` and `skills__get_skill` plus all `skill://<name>/SKILL.md` resources.
