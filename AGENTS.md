@@ -13,14 +13,14 @@ This repository manages a remote, HTTPS-protected Model Context Protocol (MCP) g
   - Reverse Proxy & Auth: `caddy:2.11.9-alpine` provides automatic Let's Encrypt HTTPS, routes OAuth 2.1 endpoints (`/.well-known/*`, `/oauth/*`) to `mcpx-oauth:9100`, and guards all MCP/REST/health routes via `forward_auth` (`mcpx-oauth` accepts either static `MCP_BEARER_TOKEN` or OAuth 2.1 PKCE JWTs authorized with `MCP_OAUTH_PASSWORD` — strictly separate from `MCP_BEARER_TOKEN` — returning `401` with RFC 9728 `WWW-Authenticate: Bearer resource_metadata=...` otherwise).
 - **MCP Gateway:** `mcpx-gateway` — custom Python MCP gateway built on the official `mcp` Python SDK, Starlette, and Uvicorn (`infra/gateway/`, `python:3.13-slim` image with `uv`/`uvx` and Node.js 22/`npx`) running on internal Docker network port `9000` (never exposed directly to the public internet).
 - **Enabled Servers & Groups (static config):**
-  - Servers (`infra/servers/<name>.json`, controlled by `"enabled": true|false`): `context7`, `uv-time`, `gemini-sound`, `mcpx-logs`, `twitterapi`, `huji-slurm`, `telegram`.
+  - Servers (`infra/servers/<name>.json`, controlled by `"enabled": true|false`): `context7`, `uv-time`, `gemini-sound`, `mcpx-logs`, `huji-slurm`, `telegram`.
   - Groups (`infra/groups/<name>.json`, controlled by `"enabled": true|false`): `ops`, `research`.
 - **Transport & Endpoints (stateless `streamable-http` + direct REST):**
   - **Unified MCP:** `https://<MCP_SUBDOMAIN>/mcp` — aggregates all enabled servers with `<server>__<tool>` namespaced tools, prompts, and `skills__list_skills` / `skills__get_skill` + `skill://` resources.
   - **Per-server MCP:** `https://<MCP_SUBDOMAIN>/<server-name>/mcp` — exposes a single upstream server with original unprefixed tool names plus `get_skill` / `skill://<server>/SKILL.md` when a skill matches.
   - **Group MCP:** `https://<MCP_SUBDOMAIN>/groups/<group-name>/mcp` — exposes a curated `<server>__<tool>` allow-list defined in `infra/groups/<group-name>.json` (e.g., starter group `ops`) with group-scoped skills.
   - **Direct REST:** `GET https://<MCP_SUBDOMAIN>/<server-name>` (tool discovery), `POST https://<MCP_SUBDOMAIN>/<server-name>/<tool_name>` (direct JSON tool call), and `GET /skills`, `POST /skills/list_skills`, `POST /skills/get_skill`.
-- **Built-in Skills (`skills/`):** Repo-managed `<skills_dir>/<name>/SKILL.md` usage guides (`huji-slurm`, `gemini-sound`, `twitterapi`, `mcpx-logs`, `mcpx-rest`, `dust-3d`, `telegram`) mounted read-only into `mcpx-gateway` at `/skills`.
+- **Built-in Skills (`skills/`):** Repo-managed `<skills_dir>/<name>/SKILL.md` usage guides (`huji-slurm`, `gemini-sound`, `mcpx-logs`, `mcpx-rest`, `dust-3d`, `telegram`) mounted read-only into `mcpx-gateway` at `/skills`.
 - **Observability:** Each gateway service writes to its own log file under `/var/log/mcpx/` (`caddy.log`, `mcpx-gateway.log`, `mcpx-oauth.log`), and each repo-hosted local server writes to its own separate rotating file under `/var/log/mcpx/servers/<server-name>.log`; all are queryable over MCP via `mcpx-logs` (`list_log_sources`, `get_logs`), and client-side inspection uses `scripts/inspect.sh` (`--list` or Anthropic's MCP Inspector web UI).
 
 ## Repository Layout
@@ -32,19 +32,18 @@ This repository manages a remote, HTTPS-protected Model Context Protocol (MCP) g
   - `testing` — Integration, CLI, and E2E testing over trivial unit tests.
   - `grow-autonomy` — Improving agent instructions and system structure from root causes.
   - `audit-agent-context` — Read-only audit of repo instructions, skills, and context quality (manual invocation).
-- `skills/` — Repo-managed MCPX usage skills (`<name>/SKILL.md` for `huji-slurm`, `gemini-sound`, `twitterapi`, `mcpx-logs`, `mcpx-rest`, `telegram`) mounted `:ro` into `mcpx-gateway` at `/skills`.
+- `skills/` — Repo-managed MCPX usage skills (`<name>/SKILL.md` for `huji-slurm`, `gemini-sound`, `mcpx-logs`, `mcpx-rest`, `telegram`) mounted `:ro` into `mcpx-gateway` at `/skills`.
 - `infra/docker-compose.yml` — Runs `mcpx-gateway` (built from `./gateway`, internal `:9000`) + `mcpx-oauth` (internal `:9100`) + `caddy` (ports `80`/`443`) with pinned image versions, memory limits, log rotation, `no-new-privileges`, shared `/var/log/mcpx` volume, and persistent `oauth-data`, `uv-cache`, `npm-cache`, `ssh-known-hosts`, and Caddy TLS volumes.
 - `infra/Caddyfile` — Automatic HTTPS + `mcpx-oauth` `forward_auth` guard + OAuth 2.1 public route forwarding + streaming reverse proxy (`flush_interval -1`) to `mcpx-gateway:9000`.
 - `infra/config.json` — Base `mcpx-gateway` configuration (`gateway` settings including `authTokens` and `skillsDir`, plus empty `servers` and `groups` merged at build/deploy time).
 - `infra/gateway/` — Custom Python MCP gateway (`Dockerfile` based on `python:3.13-slim-bookworm` + `uv`/`uvx` + Node.js 22/`npx`, `pyproject.toml`, and `mcpx_gateway/` package: `app.py`, `config.py`, `main.py`, `rest.py`, `router.py`, `skills.py`, `upstream.py`).
 - `infra/oauth/server.py` — Pure-stdlib Python OAuth 2.1 Authorization Server (RFC 9728, RFC 8414, RFC 7591 DCR, static Client ID/Secret, PKCE `S256`, refresh-token rotation, RFC 7009 revocation) and Caddy `forward_auth` verifier enforcing separation between `MCP_BEARER_TOKEN` and `MCP_OAUTH_PASSWORD`.
-- `infra/servers/<name>.json` — Per-server `mcpx-gateway` definitions under `"servers"` (`context7.json`, `uv-time.json`, `gemini-sound.json`, `mcpx-logs.json`, `twitterapi.json`, `huji-slurm.json`, `telegram.json`).
+- `infra/servers/<name>.json` — Per-server `mcpx-gateway` definitions under `"servers"` (`context7.json`, `uv-time.json`, `gemini-sound.json`, `mcpx-logs.json`, `huji-slurm.json`, `telegram.json`).
 - `infra/groups/<name>.json` — Per-group tool allow-list definitions under `"groups"` (`ops.json`, `research.json`), mapping each group name to `description` and `servers` (`{ "<server>": "*" | ["<tool>", ...] }`).
 - `infra/.env.example` — Non-secret environment variable template.
 - `servers/mcp-code-standards.md` — Coding, async, `ToolError`, logging, and secret-hygiene standard for all repo-hosted MCP servers under `servers/`.
 - `servers/gemini-sound/` — Self-contained Python `uv` MCP server for Gemini text-to-speech (`gemini_generate_sound` returning MP3 (default) or WAV `AudioContent` with optional Google Drive upload & public link sharing, default model `gemini-3.8-flash-tts`, and `gemini_sound_list_voices`).
 - `servers/mcpx-logs/` — Self-contained Python `uv` MCP server exposing `list_log_sources` and `get_logs(source, lines, search)` over `/var/log/mcpx`.
-- `servers/twitterapi/` — Self-contained Python `uv` MCP server for TwitterAPI.io (`search_users`, `get_user`, `get_user_tweets`, `search_tweets`, `get_tweet_replies`, `get_tweet_thread`) using `TWITTERAPI_API_KEY`.
 - `servers/telegram/` — Read-only Python `uv` MCP server for Telegram research (12 tools; anonymous `t.me/s/` reading, plus MTProto when `TELEGRAM_*` credentials are set), with its cache in the `telegram-data` volume.
 - `servers/huji-slurm/` — Self-contained Python `uv` MCP server for HUJI CS Slurm (`phoenix`) over persistent two-hop SSH (`bava.cs.huji.ac.il` OTP → `phoenix-gw.cs.huji.ac.il` password), with TOFU host-key pinning, atomic cluster-side secret job env (`$HOME/.config/huji-slurm/job.env`), and 10 tools (`connect`, `connection_status`, `disconnect`, `set_job_env`, `submit_job`, `job_status`, `list_jobs`, `cancel_job`, `read_file`, `cluster_info`).
 - `modal/dust_3d/` — Standalone Modal cloud MCP server for Sandflow's Dust 3D model (`app.py`, `prompt.py`, `signing.py`, vendored Apache-2.0 `execute/`, `deploy.sh`, `e2e_test.py`) with offline scale-to-zero vLLM inference, networkless secretless Sand3D sandbox execution, HMAC-signed expiring downloads, daily retention cleanup, and Modal Proxy Auth (`Modal-Key`/`Modal-Secret` or `Authorization: Bearer <wk>.<ws>`).
@@ -94,6 +93,8 @@ gcloud auth activate-service-account --key-file="$WORK_TMP/mcpx-agent-key.json"
 set -a && source "$WORK_TMP/mcpx.agent.env" && source "$WORK_TMP/mcpx.mcps.env" && set +a
 ```
 *(Note: scripts accept either `MCP_SUBDOMAIN` or `DOMAIN` from `mcpx.agent.env`, falling back to `DOMAIN` when `MCP_SUBDOMAIN` is unset, and pass MCP server tokens from `mcpx.mcps.env` via `MCPS_ENV_FILE`.)*
+
+*(Deploy scripts SSH as `VM_SSH_USER` (default `antigravity`, the owner of `~/mcp-server` on the VM) through the IAP tunnel (`USE_IAP_SSH=1`). In a cloud session, first `unset CLOUDSDK_AUTH_ACCESS_TOKEN`, which would override the activated service account, and set `SSH_KEY_EXPIRE_AFTER=1h` so the throwaway SSH key does not stay in project metadata.)*
 
 ### 3. Provision GCP Infrastructure
 ```bash

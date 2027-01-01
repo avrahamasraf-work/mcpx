@@ -2,10 +2,9 @@
   "groups": {
     "research": {
       "enabled": true,
-      "description": "Read-only OSINT & research tools (Telegram and X/Twitter)",
+      "description": "Read-only OSINT & research tools (Telegram)",
       "servers": {
-        "telegram": "*",
-        "twitterapi": "*"
+        "telegram": "*"
       }
     }
   }

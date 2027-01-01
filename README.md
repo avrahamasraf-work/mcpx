@@ -18,7 +18,7 @@ MCPX is a self-hosted, HTTPS-protected Model Context Protocol (MCP) gateway runn
    (OAuth 2.1 + PKCE + DCR)        mcpx-gateway (:9000, MCP + REST + skills/)
                                    ┌──────────┼──────────┬────────────┬──────────┬────────────┐
                                    ▼          ▼          ▼            ▼          ▼            ▼
-                               context7    uv-time  gemini-sound  mcpx-logs  twitterapi  huji-slurm  telegram
+                               context7    uv-time  gemini-sound  mcpx-logs  huji-slurm  telegram
                              (remote HTTP)(uvx stdio)(uv stdio)   (uv stdio) (uv stdio)  (uv stdio)
                                                          │            │          │            │
                                                          └────────► /var/log/mcpx ◄───────────┘
@@ -46,7 +46,6 @@ MCPX is a self-hosted, HTTPS-protected Model Context Protocol (MCP) gateway runn
 | `uv-time` | `uvx` stdio | Current time & timezone conversion (`get_current_time`, `convert_time`) |
 | `gemini-sound` | Local `uv` stdio | Gemini text-to-speech MP3 (default) / WAV audio generation (`gemini_generate_sound` with optional Google Drive upload & public link, `gemini_sound_list_voices`; default model `gemini-3.8-flash-tts`) |
 | `mcpx-logs` | Local `uv` stdio | Gateway & server log inspection (`list_log_sources`, `get_logs`) |
-| `twitterapi` | Local `uv` stdio | X (Twitter) read-only data via TwitterAPI.io (`search_users`, `get_user`, `get_user_tweets`, `search_tweets`, `get_tweet_replies`, `get_tweet_thread`) |
 | `telegram` | Local `uv` stdio | Read-only Telegram research: public channels via `t.me/s/`, plus joined chats when `TELEGRAM_*` MTProto credentials are set (12 tools) |
 | `huji-slurm` | Local `uv` stdio | HUJI CS Slurm (`phoenix`) job submission & monitoring over persistent 2-hop SSH (`connect`, `connection_status`, `disconnect`, `set_job_env`, `submit_job`, `job_status`, `list_jobs`, `cancel_job`, `read_file`, `cluster_info`) |
 
@@ -94,7 +93,7 @@ Every file is the single source of truth for its entry—toggle `"enabled": true
 
 ### 2. Built-in Skills (`skills/`)
 
-MCPX includes a repo-managed `skills/` directory (`huji-slurm`, `gemini-sound`, `twitterapi`, `mcpx-logs`, `mcpx-rest`, `telegram`) mounted read-only into `mcpx-gateway` at `/skills`:
+MCPX includes a repo-managed `skills/` directory (`huji-slurm`, `gemini-sound`, `mcpx-logs`, `mcpx-rest`, `telegram`) mounted read-only into `mcpx-gateway` at `/skills`:
 
 - **Per-server MCP (`/<server>/mcp`):** servers with matching skills expose `get_skill` (optional `name` and `file` args), list `skill://<name>/SKILL.md` under `resources/list`, and advertise `get_skill` in `initialize` `instructions`.
 - **Unified MCP (`/mcp`):** exposes `skills__list_skills` and `skills__get_skill` plus all `skill://<name>/SKILL.md` resources.
@@ -111,7 +110,6 @@ Never commit secrets to git. All MCP gateway and server tokens live in `mcpx.mcp
 - `MCP_OAUTH_CLIENT_ID`, `MCP_OAUTH_CLIENT_SECRET` — optional pre-registered static OAuth 2.1 client credentials.
 - `GEMINI_TOKEN` — API key used by `gemini-sound`.
 - `GOOGLE_DRIVE_CLIENT_ID`, `GOOGLE_DRIVE_CLIENT_SECRET`, `GOOGLE_DRIVE_REFRESH_TOKEN`, and optional `GOOGLE_DRIVE_FOLDER_ID` — OAuth 2.0 credentials used by `gemini-sound` when `save_to_drive=true`.
-- `TWITTERAPI_API_KEY` — API key (`X-API-Key`) used by `twitterapi` for TwitterAPI.io.
 - `HUJI_LOGIN`, `HUJI_PASSWORD`, `HUJI_WORK_DIR` — HUJI CS cluster login, password, and Slurm lab work directory (`/cs/labs/<supervisor>/<login>`) used by `huji-slurm`. OTPs are never stored.
 - Any additional tokens referenced via `${ENV_VAR}` by custom servers in `infra/servers/<name>.json`.
 
@@ -165,7 +163,7 @@ Inspect the live gateway directly from your terminal or browser:
   - `get_logs(source, lines, search)` — tails and optionally filters recent log lines (gateway logs write to `/var/log/mcpx/mcpx-gateway.log`).
 - **Via SSH (Docker Compose logs):**
   ```bash
-  gcloud compute ssh mcpx-gateway --zone=us-east1-b --project="$GCP_PROJECT_ID" \
+  gcloud compute ssh antigravity@mcpx-gateway --tunnel-through-iap --zone=us-east1-b --project="$GCP_PROJECT_ID" \
     --command='cd ~/mcp-server && sudo docker compose logs --tail=100'
   ```
 

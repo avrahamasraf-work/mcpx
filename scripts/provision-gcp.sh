@@ -21,7 +21,8 @@ DISK_SIZE="${DISK_SIZE:-30GB}"
 DISK_TYPE="${DISK_TYPE:-pd-standard}"
 MCP_SUBDOMAIN="${MCP_SUBDOMAIN:-${DOMAIN:-mcpx.duckdns.org}}"
 SSH_SOURCE_RANGES="${SSH_SOURCE_RANGES:-35.235.240.0/20}"
-USE_IAP_SSH="${USE_IAP_SSH:-0}"
+USE_IAP_SSH="${USE_IAP_SSH:-1}"
+VM_SSH_USER="${VM_SSH_USER:-antigravity}"
 
 ACTIVE_ACCOUNT="$(gcloud auth list --filter=status:ACTIVE --format='value(account)' 2>/dev/null | head -n 1 || true)"
 if [ -z "${ACTIVE_ACCOUNT}" ]; then
@@ -136,7 +137,7 @@ if [ "${USE_IAP_SSH}" = "1" ]; then
 fi
 LAST_SSH_ERR=""
 for attempt in $(seq 1 30); do
-  if SSH_OUT="$(gcloud compute ssh "${VM_NAME}" \
+  if SSH_OUT="$(gcloud compute ssh "${VM_SSH_USER}@${VM_NAME}" \
     --zone="${GCP_ZONE}" \
     --project="${GCP_PROJECT_ID}" \
     --quiet \

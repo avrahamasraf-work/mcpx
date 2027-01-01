@@ -11,7 +11,7 @@ Use this skill to inspect gateway and MCP server logs under `/var/log/mcpx`.
 
 - `list_log_sources()` — lists available gateway logs (`mcpx-gateway`, `caddy`, `mcpx-oauth`) and per-server logs (`/var/log/mcpx/servers/<name>.log`) with `exists`, `size_bytes`, and `modified_at` metadata.
 - `get_logs(source, lines=100, search=None)`:
-  - `source`: `mcpx-gateway`, `caddy`, `mcpx-oauth`, or an MCP server name (e.g. `huji-slurm`, `gemini-sound`, `twitterapi`, `mcpx-logs`). If a server has no dedicated file (such as `uv-time` or `context7`), it automatically filters `mcpx-gateway.log` for that server name.
+  - `source`: `mcpx-gateway`, `caddy`, `mcpx-oauth`, or an MCP server name (e.g. `huji-slurm`, `gemini-sound`, `telegram`, `mcpx-logs`). If a server has no dedicated file (such as `uv-time` or `context7`), it automatically filters `mcpx-gateway.log` for that server name.
   - `lines`: trailing lines to return (clamped to `1..1000`, default `100`).
   - `search`: optional case-insensitive substring filter.
 

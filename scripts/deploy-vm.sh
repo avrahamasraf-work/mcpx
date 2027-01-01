@@ -25,7 +25,10 @@ MCP_OAUTH_CLIENT_SECRET="${MCP_OAUTH_CLIENT_SECRET:-}"
 CONFIG_FILE="${CONFIG_FILE:-}"
 MCPS_ENV_FILE="${MCPS_ENV_FILE:-}"
 SKIP_DNS_CHECK="${SKIP_DNS_CHECK:-0}"
-USE_IAP_SSH="${USE_IAP_SSH:-0}"
+USE_IAP_SSH="${USE_IAP_SSH:-1}"
+# The stack lives in this user's ~/mcp-server; any other user would create a second copy.
+VM_SSH_USER="${VM_SSH_USER:-antigravity}"
+SSH_TARGET="${VM_SSH_USER}@${VM_NAME}"
 
 read_env_from_file() {
   local key="$1"
@@ -71,6 +74,10 @@ SSH_IAP_ARGS=()
 if [ "${USE_IAP_SSH}" = "1" ]; then
   SSH_IAP_ARGS+=(--tunnel-through-iap)
 fi
+# Set for throwaway machines so their SSH key does not stay in project metadata (e.g. 1h).
+if [ -n "${SSH_KEY_EXPIRE_AFTER:-}" ]; then
+  SSH_IAP_ARGS+=(--ssh-key-expire-after="${SSH_KEY_EXPIRE_AFTER}")
+fi
 
 VM_IP="$(gcloud compute instances describe "${VM_NAME}" \
   --zone="${GCP_ZONE}" \
@@ -95,7 +102,7 @@ if [ "${SKIP_DNS_CHECK}" != "1" ]; then
 fi
 
 ssh_vm() {
-  gcloud compute ssh "${VM_NAME}" \
+  gcloud compute ssh "${SSH_TARGET}" \
     --zone="${GCP_ZONE}" \
     --project="${GCP_PROJECT_ID}" \
     --quiet \
@@ -207,16 +214,16 @@ echo "==> Uploading gateway configs and local MCP servers to ~/mcp-server/..."
 scp_vm \
   "${REPO_ROOT}/infra/docker-compose.yml" \
   "${REPO_ROOT}/infra/Caddyfile" \
-  "${VM_NAME}:~/mcp-server/"
+  "${SSH_TARGET}:~/mcp-server/"
 
 scp_vm \
   "${EFFECTIVE_CONFIG_FILE}" \
-  "${VM_NAME}:~/mcp-server/config.json"
+  "${SSH_TARGET}:~/mcp-server/config.json"
 
 scp_vm \
   --scp-flag="-p" \
   "${TMP_ENV}" \
-  "${VM_NAME}:~/mcp-server/.env"
+  "${SSH_TARGET}:~/mcp-server/.env"
 
 if [ -d "${REPO_ROOT}/servers" ]; then
   SERVER_ENTRIES=()
@@ -229,7 +236,7 @@ if [ -d "${REPO_ROOT}/servers" ]; then
     scp_vm \
       --recurse \
       "${SERVER_ENTRIES[@]}" \
-      "${VM_NAME}:~/mcp-server/servers.new/"
+      "${SSH_TARGET}:~/mcp-server/servers.new/"
   fi
 fi
 
@@ -244,7 +251,7 @@ if [ -d "${REPO_ROOT}/skills" ]; then
     scp_vm \
       --recurse \
       "${SKILL_ENTRIES[@]}" \
-      "${VM_NAME}:~/mcp-server/skills.new/"
+      "${SSH_TARGET}:~/mcp-server/skills.new/"
   fi
 fi
 
@@ -259,7 +266,7 @@ if [ -d "${REPO_ROOT}/infra/oauth" ]; then
     scp_vm \
       --recurse \
       "${OAUTH_ENTRIES[@]}" \
-      "${VM_NAME}:~/mcp-server/oauth.new/"
+      "${SSH_TARGET}:~/mcp-server/oauth.new/"
   fi
 fi
 
@@ -283,7 +290,7 @@ fi
 scp_vm \
   --recurse \
   "${GATEWAY_ENTRIES[@]}" \
-  "${VM_NAME}:~/mcp-server/gateway.new/"
+  "${SSH_TARGET}:~/mcp-server/gateway.new/"
 
 echo "==> Locking permissions, syncing gateway/, servers/, skills/, and oauth/, building mcpx-gateway, and starting Docker Compose stack..."
 ssh_vm 'bash -s' <<'REMOTE_START'
@@ -349,7 +356,7 @@ done
 if [ "${READY}" -ne 1 ]; then
   echo "ERROR: Timed out waiting for https://${MCP_SUBDOMAIN}/_readyz to return HTTP 200 (status=ready)." >&2
   echo "Inspect remote container logs with:" >&2
-  echo "  gcloud compute ssh ${VM_NAME} --zone=${GCP_ZONE} --project=${GCP_PROJECT_ID} --command='cd ~/mcp-server && sudo docker compose logs --tail=50'" >&2
+  echo "  gcloud compute ssh ${SSH_TARGET} --tunnel-through-iap --zone=${GCP_ZONE} --project=${GCP_PROJECT_ID} --command='cd ~/mcp-server && sudo docker compose logs --tail=50'" >&2
   exit 1
 fi
 
