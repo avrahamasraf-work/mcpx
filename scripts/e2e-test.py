@@ -288,7 +288,7 @@ class McpStreamableClient:
         return resp.get("result", {}), ms
 
 
-DEFAULT_SERVERS = ["context7", "uv-time", "gemini-sound", "mcpx-logs", "huji-slurm"]
+DEFAULT_SERVERS = ["context7", "uv-time", "gemini-sound", "mcpx-logs", "huji-slurm", "socialdata"]
 DEFAULT_GROUPS = ["ops"]
 
 
@@ -946,6 +946,24 @@ def _parse_tool_json(result: dict[str, Any], label: str) -> dict[str, Any]:
     parsed = json.loads(text)
     assert isinstance(parsed, dict), f"Expected JSON object from {label}, got: {type(parsed).__name__}"
     return parsed
+
+
+def run_socialdata_e2e(base_url: str, token: str) -> McpStreamableClient:
+    print("\n==> E2E test: socialdata (remote SocialData X/Twitter MCP)")
+    client = McpStreamableClient(f"{base_url}/socialdata/mcp", token, timeout=45.0)
+    init_ms = client.initialize()
+    tools, list_ms = client.list_tools()
+    tool_names = [t.get("name") for t in tools]
+    for expected in ("search_tweets", "get_user_by_username", "get_tweet"):
+        assert expected in tool_names, f"Expected {expected} in socialdata tools, got {tool_names}"
+
+    # One real (billed, $0.0002) lookup: listing tools succeeds even with a bad key or no balance.
+    res, ms = client.call_tool("get_user_by_username", {"username": "OpenAI"})
+    text = " ".join(str(c.get("text", "")) for c in res.get("content", []))
+    assert not res.get("isError") and '"openai"' in text.lower(), f"socialdata lookup failed: {res}"
+
+    print(f"    PASS  socialdata initialize={init_ms:.1f}ms tools/list={list_ms:.1f}ms get_user_by_username={ms:.1f}ms tools={len(tool_names)}")
+    return client
 
 
 def run_huji_slurm_e2e(
@@ -1785,6 +1803,8 @@ def main() -> int:
             logs_client = run_mcpx_logs_e2e(base_url, args.token)
         elif server == "gemini-sound":
             run_gemini_sound_e2e(base_url, args.token, call_generate=args.call_gemini_sound)
+        elif server == "socialdata":
+            run_socialdata_e2e(base_url, args.token)
         elif server == "huji-slurm":
             run_huji_slurm_e2e(base_url, args.token, logs_client=logs_client)
         else:
