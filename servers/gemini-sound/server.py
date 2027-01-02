@@ -128,7 +128,7 @@ def _get_client() -> object:
     api_key = (os.environ.get("GEMINI_TOKEN") or "").strip()
     if not api_key:
         raise ToolError(
-            "GEMINI_TOKEN is not set. Add it to mcpx.mcps.env before calling gemini-sound tools."
+            "GEMINI_TOKEN is not set. Set it in the deploy environment and redeploy before calling gemini-sound tools."
         )
     return _build_client(api_key)
 
@@ -286,7 +286,7 @@ def _drive_credential_spec() -> tuple[str, str, str, str]:
         raise ToolError(
             "Google Drive credentials are not configured. Set "
             "GOOGLE_DRIVE_CLIENT_ID, GOOGLE_DRIVE_CLIENT_SECRET, and GOOGLE_DRIVE_REFRESH_TOKEN "
-            "in mcpx.mcps.env."
+            "in the deploy environment."
         )
     return client_id, client_secret, refresh_token, token_uri
 

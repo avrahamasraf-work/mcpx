@@ -24,8 +24,6 @@ Modes:
 Environment:
   MCP_SUBDOMAIN / DOMAIN   Gateway hostname (e.g. mcpx.duckdns.org)
   MCP_BEARER_TOKEN         Gateway Bearer token
-  AGENT_ENV_FILE           Optional path to mcpx.agent.env to source
-  MCPS_ENV_FILE            Optional path to mcpx.mcps.env to source
 EOF
 }
 
@@ -34,31 +32,9 @@ if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
   exit 0
 fi
 
-if [ -n "${AGENT_ENV_FILE:-}" ]; then
-  if [ ! -f "${AGENT_ENV_FILE}" ]; then
-    echo "ERROR: AGENT_ENV_FILE not found: ${AGENT_ENV_FILE}" >&2
-    exit 1
-  fi
-  set -a
-  # shellcheck disable=SC1090
-  source "${AGENT_ENV_FILE}"
-  set +a
-fi
-
-if [ -n "${MCPS_ENV_FILE:-}" ]; then
-  if [ ! -f "${MCPS_ENV_FILE}" ]; then
-    echo "ERROR: MCPS_ENV_FILE not found: ${MCPS_ENV_FILE}" >&2
-    exit 1
-  fi
-  set -a
-  # shellcheck disable=SC1090
-  source "${MCPS_ENV_FILE}"
-  set +a
-fi
-
 MCP_SUBDOMAIN="${MCP_SUBDOMAIN:-${DOMAIN:-}}"
-: "${MCP_SUBDOMAIN:?Set MCP_SUBDOMAIN or DOMAIN (or pass AGENT_ENV_FILE)}"
-: "${MCP_BEARER_TOKEN:?Set MCP_BEARER_TOKEN (or pass MCPS_ENV_FILE)}"
+: "${MCP_SUBDOMAIN:?Set MCP_SUBDOMAIN or DOMAIN}"
+: "${MCP_BEARER_TOKEN:?Set MCP_BEARER_TOKEN}"
 
 BASE_URL="${MCP_SUBDOMAIN%/}"
 if [[ ! "${BASE_URL}" =~ ^https?:// ]]; then

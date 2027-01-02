@@ -18,7 +18,7 @@ MCPX is a self-hosted, HTTPS-protected Model Context Protocol (MCP) gateway runn
    (OAuth 2.1 + PKCE + DCR)        mcpx-gateway (:9000, MCP + REST + skills/)
                                    ┌──────────┼──────────┬────────────┬──────────┬────────────┐
                                    ▼          ▼          ▼            ▼          ▼            ▼
-                               context7    uv-time  gemini-sound  mcpx-logs  twitterapi  huji-slurm
+                               context7    uv-time  gemini-sound  mcpx-logs  huji-slurm  telegram  socialdata
                              (remote HTTP)(uvx stdio)(uv stdio)   (uv stdio) (uv stdio)  (uv stdio)
                                                          │            │          │            │
                                                          └────────► /var/log/mcpx ◄───────────┘
@@ -46,7 +46,8 @@ MCPX is a self-hosted, HTTPS-protected Model Context Protocol (MCP) gateway runn
 | `uv-time` | `uvx` stdio | Current time & timezone conversion (`get_current_time`, `convert_time`) |
 | `gemini-sound` | Local `uv` stdio | Gemini text-to-speech MP3 (default) / WAV audio generation (`gemini_generate_sound` with optional Google Drive upload & public link, `gemini_sound_list_voices`; default model `gemini-3.8-flash-tts`) |
 | `mcpx-logs` | Local `uv` stdio | Gateway & server log inspection (`list_log_sources`, `get_logs`) |
-| `twitterapi` | Local `uv` stdio | X (Twitter) read-only data via TwitterAPI.io (`search_users`, `get_user`, `get_user_tweets`, `search_tweets`, `get_tweet_replies`, `get_tweet_thread`) |
+| `telegram` | Local `uv` stdio | Read-only Telegram research: public channels via `t.me/s/`, plus joined chats when `TELEGRAM_*` MTProto credentials are set (12 tools) |
+| `socialdata` | Remote Streamable HTTP (SocialData) | Read-only X (Twitter): search, profiles, timelines, threads, replies, followers (14 tools, billed per result from a prepaid balance) |
 | `huji-slurm` | Local `uv` stdio | HUJI CS Slurm (`phoenix`) job submission & monitoring over persistent 2-hop SSH (`connect`, `connection_status`, `disconnect`, `set_job_env`, `submit_job`, `job_status`, `list_jobs`, `cancel_job`, `read_file`, `cluster_info`) |
 
 ---
@@ -71,7 +72,7 @@ Every file is the single source of truth for its entry—toggle `"enabled": true
 - **Add a new server:**
   1. Create `infra/servers/<name>.json` with `"enabled": true` and its `mcpx-gateway` server definition under `"servers"` (remote `url` + `transportType`, or `uv`/`uvx` stdio `command` + `args`).
   2. If it is a repo-hosted Python server, place the script in `servers/<name>/server.py` (PEP 723 inline metadata) and invoke it via `uv run --script /servers/<name>/server.py`.
-  3. Reference any required secrets via `${ENV_VAR}` in the JSON and store the real values in `mcpx.mcps.env`.
+  3. Reference any required secrets via `${ENV_VAR}` in the JSON and set the real values as environment variables.
   4. Redeploy.
 - **Add a new tool group:**
   1. Create `infra/groups/<group-name>.json` with `"enabled": true` mapping enabled server names to either `"*"` (all tools) or an explicit list of tool names:
@@ -93,24 +94,24 @@ Every file is the single source of truth for its entry—toggle `"enabled": true
 
 ### 2. Built-in Skills (`skills/`)
 
-MCPX includes a repo-managed `skills/` directory (`huji-slurm`, `gemini-sound`, `twitterapi`, `mcpx-logs`, `mcpx-rest`) mounted read-only into `mcpx-gateway` at `/skills`:
+MCPX includes a repo-managed `skills/` directory (`huji-slurm`, `gemini-sound`, `mcpx-logs`, `mcpx-rest`, `telegram`, `socialdata`) mounted read-only into `mcpx-gateway` at `/skills`:
 
 - **Per-server MCP (`/<server>/mcp`):** servers with matching skills expose `get_skill` (optional `name` and `file` args), list `skill://<name>/SKILL.md` under `resources/list`, and advertise `get_skill` in `initialize` `instructions`.
 - **Unified MCP (`/mcp`):** exposes `skills__list_skills` and `skills__get_skill` plus all `skill://<name>/SKILL.md` resources.
 - **Group MCP (`/groups/<group>/mcp`):** scopes `skills__list_skills`, `skills__get_skill`, and `skill://` resources to servers enabled in that group.
 - **Add a new skill:** create `skills/<skill-name>/SKILL.md` with YAML frontmatter (`name`, `description`, optional `server`) and any reference files inside `skills/<skill-name>/`, then redeploy (`--check-config` validates frontmatter automatically).
 
-### 3. Manage Secrets (`mcpx.mcps.env`)
+### 3. Manage Secrets (environment variables)
 
-Never commit secrets to git. All MCP gateway and server tokens live in `mcpx.mcps.env` (stored in Google Drive folder `mcpx/` alongside `mcpx.agent.env` and `mcpx-agent-key.json`):
+Never commit secrets to git. All settings and tokens are environment variables: set on the Claude Code cloud environment, or exported in your shell. The deploy needs `GCP_PROJECT_ID`, `DOMAIN` (or `MCP_SUBDOMAIN`) and, without your own `gcloud` login, `GCP_JSON`. Gateway and server tokens:
 
 - `MCP_BEARER_TOKEN` — static Bearer token for `Authorization: Bearer <token>` headers on MCP and REST endpoints (rejected by the OAuth 2.1 consent screen).
 - `MCP_OAUTH_PASSWORD` — required OAuth 2.1 consent screen password, strictly distinct from `MCP_BEARER_TOKEN` (rejected if sent as a raw `Authorization: Bearer` header).
 - `MCP_OAUTH_SIGNING_KEY` — optional HS256 JWT signing key for OAuth access tokens (rotating invalidates previously minted OAuth JWTs).
 - `MCP_OAUTH_CLIENT_ID`, `MCP_OAUTH_CLIENT_SECRET` — optional pre-registered static OAuth 2.1 client credentials.
 - `GEMINI_TOKEN` — API key used by `gemini-sound`.
+- `SOCIALDATA_TOKEN` — API key used by `socialdata` for SocialData (sent as a Bearer header by the gateway).
 - `GOOGLE_DRIVE_CLIENT_ID`, `GOOGLE_DRIVE_CLIENT_SECRET`, `GOOGLE_DRIVE_REFRESH_TOKEN`, and optional `GOOGLE_DRIVE_FOLDER_ID` — OAuth 2.0 credentials used by `gemini-sound` when `save_to_drive=true`.
-- `TWITTERAPI_API_KEY` — API key (`X-API-Key`) used by `twitterapi` for TwitterAPI.io.
 - `HUJI_LOGIN`, `HUJI_PASSWORD`, `HUJI_WORK_DIR` — HUJI CS cluster login, password, and Slurm lab work directory (`/cs/labs/<supervisor>/<login>`) used by `huji-slurm`. OTPs are never stored.
 - Any additional tokens referenced via `${ENV_VAR}` by custom servers in `infra/servers/<name>.json`.
 
@@ -126,18 +127,26 @@ Never commit secrets to git. All MCP gateway and server tokens live in `mcpx.mcp
 
 ### 4. Deploy to GCP
 
-With `gcloud` authenticated and `mcpx.agent.env` loaded (for `GCP_PROJECT_ID` and `DOMAIN` / `MCP_SUBDOMAIN`):
+With the variables above set, and `gcloud` signed in:
 
 ```bash
-MCPS_ENV_FILE=/path/to/mcpx.mcps.env bash scripts/mcp-servers.sh deploy
+bash scripts/mcp-servers.sh deploy
 ```
+
+Without a `gcloud` login (cloud sessions, CI), `scripts/gcp-run.sh` signs in from `GCP_JSON`:
+
+```bash
+bash scripts/gcp-run.sh bash scripts/mcp-servers.sh deploy
+```
+
+The deploy writes the VM `.env` from your environment. It stops if that would remove a key the VM already has (`ALLOW_ENV_REMOVAL=1` removes it).
 
 This merges `infra/config.json` with the active `infra/servers/<name>.json` and `infra/groups/<name>.json` definitions, uploads `infra/gateway/`, configs, `servers/`, and `skills/` to the VM, builds and restarts Docker Compose, and runs `scripts/e2e-test.py`.
 
 To also run a live Gemini audio generation check during deployment:
 
 ```bash
-MCPS_ENV_FILE=/path/to/mcpx.mcps.env E2E_EXTRA_ARGS="--call-gemini-sound" bash scripts/mcp-servers.sh deploy
+E2E_EXTRA_ARGS="--call-gemini-sound" bash scripts/mcp-servers.sh deploy
 ```
 
 ### 5. Client-Side Observability (`scripts/inspect.sh`)
@@ -146,13 +155,11 @@ Inspect the live gateway directly from your terminal or browser:
 
 - **Print every enabled server's tools and descriptions (CLI catalog):**
   ```bash
-  AGENT_ENV_FILE=/path/to/mcpx.agent.env MCPS_ENV_FILE=/path/to/mcpx.mcps.env \
-    bash scripts/inspect.sh --list
+  bash scripts/inspect.sh --list
   ```
 - **Launch Anthropic's interactive MCP Inspector web UI:**
   ```bash
-  AGENT_ENV_FILE=/path/to/mcpx.agent.env MCPS_ENV_FILE=/path/to/mcpx.mcps.env \
-    bash scripts/inspect.sh              # opens with all enabled servers
+  bash scripts/inspect.sh              # opens with all enabled servers
   bash scripts/inspect.sh gemini-sound   # opens focused on gemini-sound
   ```
   `scripts/inspect.sh` writes a `chmod 600` temporary config with Bearer auth, launches `@modelcontextprotocol/inspector`, and deletes the temporary file on exit.
@@ -164,7 +171,7 @@ Inspect the live gateway directly from your terminal or browser:
   - `get_logs(source, lines, search)` — tails and optionally filters recent log lines (gateway logs write to `/var/log/mcpx/mcpx-gateway.log`).
 - **Via SSH (Docker Compose logs):**
   ```bash
-  gcloud compute ssh mcpx-gateway --zone=us-east1-b --project="$GCP_PROJECT_ID" \
+  gcloud compute ssh antigravity@mcpx-gateway --tunnel-through-iap --zone=us-east1-b --project="$GCP_PROJECT_ID" \
     --command='cd ~/mcp-server && sudo docker compose logs --tail=100'
   ```
 
@@ -243,7 +250,7 @@ curl -sS -X POST \
 
 `modal/dust_3d/` deploys a separate serverless **Dust 3D** MCP server on **Modal** (`Sandflow/dust-research-v1-9b`, CC BY-NC 4.0) that turns 1–4 images or a text description into an editable Sand3D Python program plus a downloadable GLB/OBJ/STL/USDA file:
 
-- **Deploy:** `bash modal/dust_3d/deploy.sh` (loads `MODAL_TOKEN_ID` `ak-...`, `MODAL_TOKEN_SECRET` `as-...`, and optional `HF_TOKEN` from `ENV_FILE`, defaulting to `/home/avreymi/mcpx/env/mcpx.mcps.env`; creates Modal Secrets `hf-token` and `dust-3d-signing`).
+- **Deploy:** `bash modal/dust_3d/deploy.sh` (loads `MODAL_TOKEN_ID` `ak-...`, `MODAL_TOKEN_SECRET` `as-...`, and optional `HF_TOKEN` from the environment, or from `ENV_FILE` if set; creates Modal Secrets `hf-token` and `dust-3d-signing`).
 - **Live E2E verification:** `uvx --from modal --with httpx python modal/dust_3d/e2e_test.py` (verifies weight caching, Proxy Auth, `run_sand3d`, sandbox enforcement, `generate_3d` text + image, and daily cleanup).
 - **Scale-to-zero & isolation:** `DustModel` runs offline on `L40S` (`min_containers=0`, `max_containers=1`, `scaledown_window=60`, zero secrets); `run_sand3d` executes untrusted code in an ephemeral `modal.Sandbox` with `block_network=True`, zero secrets, and vendored Apache-2.0 Sandflow policy/audit guards.
 - **Client connection (Modal Proxy Auth):** pass either `Modal-Key: <MODAL_KEY>` + `Modal-Secret: <MODAL_SECRET>` headers or `Authorization: Bearer <MODAL_KEY>.<MODAL_SECRET>` (`wk-...` / `ws-...`) to the deployed `dust-3d-mcp` URL (`/mcp`). Download links (`glb_url`) are served from `dust-3d-files` with expiring HMAC-SHA256 signatures.

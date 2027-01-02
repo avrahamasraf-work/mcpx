@@ -1,0 +1,12 @@
+{
+  "groups": {
+    "research": {
+      "enabled": true,
+      "description": "Read-only OSINT & research tools (Telegram and X/Twitter)",
+      "servers": {
+        "telegram": "*",
+        "socialdata": "*"
+      }
+    }
+  }
+}

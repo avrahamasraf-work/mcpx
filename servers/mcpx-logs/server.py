@@ -39,10 +39,12 @@ GATEWAY_LOG_FILES: dict[str, str] = {
 
 SOURCE_PATTERN = re.compile(r"^[a-zA-Z0-9._-]+$")
 SECRET_KEYS = (
-    "api_key|gemini_api_key|gemini_token|twitterapi_api_key|huji_password|otp"
+    "api_key|gemini_api_key|gemini_token|huji_password|otp"
     "|google_drive_client_secret|google_drive_refresh_token"
     "|mcp_bearer_token|mcp_oauth_password|mcp_oauth_client_secret"
     "|mcp_oauth_signing_key|client_secret|refresh_token|access_token|password|code_verifier"
+    "|telegram_api_hash|telegram_session_string|telegram_proxy_url"
+    "|socialdata_token"
     "|modal_token_id|modal_token_secret|modal_key|modal_secret|modal-key|modal-secret"
     "|hf_token|dust_signing_secret"
     "|x-api-key|x-goog-api-key"

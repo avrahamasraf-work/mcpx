@@ -1,0 +1,13 @@
+{
+  "servers": {
+    "socialdata": {
+      "enabled": true,
+      "url": "https://api.socialdata.tools/mcp",
+      "transportType": "streamable-http",
+      "headers": {
+        "Authorization": "Bearer ${SOCIALDATA_TOKEN}"
+      },
+      "timeout": 60
+    }
+  }
+}
