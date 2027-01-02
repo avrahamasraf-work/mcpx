@@ -11,7 +11,7 @@ set -euo pipefail
 export PATH="$HOME/google-cloud-sdk/bin:$PATH"
 export CLOUDSDK_CORE_DISABLE_PROMPTS=1
 
-GCP_PROJECT_ID="${GCP_PROJECT_ID:?Set GCP_PROJECT_ID (e.g. from mcpx.agent.env)}"
+GCP_PROJECT_ID="${GCP_PROJECT_ID:?Set GCP_PROJECT_ID in the environment}"
 GCP_REGION="${GCP_REGION:-us-east1}"
 GCP_ZONE="${GCP_ZONE:-${GCP_REGION}-b}"
 VM_NAME="${VM_NAME:-mcpx-gateway}"
@@ -27,7 +27,7 @@ VM_SSH_USER="${VM_SSH_USER:-antigravity}"
 ACTIVE_ACCOUNT="$(gcloud auth list --filter=status:ACTIVE --format='value(account)' 2>/dev/null | head -n 1 || true)"
 if [ -z "${ACTIVE_ACCOUNT}" ]; then
   echo "ERROR: No active gcloud account found. Authenticate first with:" >&2
-  echo "  gcloud auth activate-service-account --key-file=<path-to-mcpx-agent-key.json>" >&2
+  echo "  bash scripts/gcp-run.sh bash scripts/provision-gcp.sh   (signs in with \$GCP_JSON)" >&2
   exit 1
 fi
 echo "==> Active gcloud account: ${ACTIVE_ACCOUNT}"

@@ -204,7 +204,7 @@ def _require_work_dir() -> str:
     if not work_dir or not work_dir.startswith("/") or "\x00" in work_dir:
         raise ToolError(
             "HUJI_WORK_DIR is not configured as an absolute path. "
-            "Set HUJI_WORK_DIR=/cs/labs/<supervisor>/<login> in mcpx.mcps.env and redeploy."
+            "Set HUJI_WORK_DIR=/cs/labs/<supervisor>/<login> in the deploy environment and redeploy."
         )
     return work_dir
 
@@ -617,7 +617,7 @@ class HujiClusterSession:
                 "connected": False,
                 "status": "failed",
                 "stage": "config",
-                "error": "HUJI_LOGIN and HUJI_PASSWORD must be configured in mcpx.mcps.env before calling connect.",
+                "error": "HUJI_LOGIN and HUJI_PASSWORD must be set in the deploy environment before calling connect.",
             }
 
         jump_host = _jump_host()

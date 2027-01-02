@@ -4,7 +4,7 @@ This repository manages a remote, HTTPS-protected Model Context Protocol (MCP) g
 
 ## Architecture Overview
 
-- **Cloud Provider & Project:** GCP (`GCP_PROJECT_ID` stored in private `mcpx.agent.env` inside Google Drive folder `mcpx/`; currently `mcpx-515813`).
+- **Cloud Provider & Project:** GCP (`GCP_PROJECT_ID` environment variable; currently `mcpx-515813`).
 - **Compute Tier:** GCP Always Free `e2-micro` VM (`us-east1` / `us-east1-b`, Ubuntu 24.04 LTS, 30 GB `pd-standard` boot disk, 2 GB `/swapfile`).
 - **Networking & TLS:**
   - Regional static external IP attached to the VM.
@@ -47,9 +47,10 @@ This repository manages a remote, HTTPS-protected Model Context Protocol (MCP) g
 - `servers/telegram/` — Read-only Python `uv` MCP server for Telegram research (12 tools; anonymous `t.me/s/` reading, plus MTProto when `TELEGRAM_*` credentials are set), with its cache in the `telegram-data` volume.
 - `servers/huji-slurm/` — Self-contained Python `uv` MCP server for HUJI CS Slurm (`phoenix`) over persistent two-hop SSH (`bava.cs.huji.ac.il` OTP → `phoenix-gw.cs.huji.ac.il` password), with TOFU host-key pinning, atomic cluster-side secret job env (`$HOME/.config/huji-slurm/job.env`), and 10 tools (`connect`, `connection_status`, `disconnect`, `set_job_env`, `submit_job`, `job_status`, `list_jobs`, `cancel_job`, `read_file`, `cluster_info`).
 - `modal/dust_3d/` — Standalone Modal cloud MCP server for Sandflow's Dust 3D model (`app.py`, `prompt.py`, `signing.py`, vendored Apache-2.0 `execute/`, `deploy.sh`, `e2e_test.py`) with offline scale-to-zero vLLM inference, networkless secretless Sand3D sandbox execution, HMAC-signed expiring downloads, daily retention cleanup, and Modal Proxy Auth (`Modal-Key`/`Modal-Secret` or `Authorization: Bearer <wk>.<ws>`).
+- `scripts/gcp-run.sh` — Runs a command with `gcloud` signed in from `GCP_JSON`, in a temporary config removed on exit.
 - `scripts/provision-gcp.sh` — Idempotently enables Compute Engine API, reserves static IP, sets firewall rules, and creates the VM.
 - `scripts/mcp-servers.sh` — Config builder and deployment entrypoint (`list`, `list-groups`, `build-config`, `start`/`deploy`); discovers enabled entries from `infra/servers/*.json` and `infra/groups/*.json` via each file's `"enabled"` flag, merges them with `infra/config.json`, validates group server references, and invokes `scripts/deploy-vm.sh` with `MCPS_ENV_FILE`.
-- `scripts/deploy-vm.sh` — Verifies DNS, configures 2 GB `/swapfile` + Docker, uploads `infra/gateway/`, `infra/oauth/`, configs, `servers/`, `skills/`, and `.env`, validates `config.json` + `skills/`, builds and starts Docker Compose, verifies `uv`/`uvx`, checks HTTPS auth (`401` vs `200`), and runs `scripts/e2e-test.py`.
+- `scripts/deploy-vm.sh` — Verifies DNS, configures 2 GB `/swapfile` + Docker, uploads `infra/gateway/`, `infra/oauth/`, configs, `servers/`, `skills/`, and an `.env` written from the environment (refusing to drop keys the VM already has), validates `config.json` + `skills/`, builds and starts Docker Compose, verifies `uv`/`uvx`, checks HTTPS auth (`401` vs `200`), and runs `scripts/e2e-test.py`.
 - `scripts/inspect.sh` — Client-side observability tool: `--list` prints tools/descriptions across all enabled servers, and default mode launches Anthropic's interactive MCP Inspector web UI with temporary `chmod 600` config.
 - `scripts/mcp-call.py` — Stdlib-only Streamable HTTP CLI caller for invoking any MCP tool during debugging (`--stdin` keeps OTPs and secrets out of shell history/`argv`).
 - `scripts/e2e-test.py` — Live E2E integration test & latency profiler against `https://<MCP_SUBDOMAIN>` (auth & token-separation checks, OAuth 2.1 flow + static client check, `/_healthz` & `/_readyz`, real MCP `initialize`/`tools/list`/`tools/call` + `skills` tools/resources across `/mcp`, `/<server>/mcp`, and `/groups/<name>/mcp`, direct REST `GET /<server>` + `POST /<server>/<tool>` + `/skills`, and p50/p95 latency budgets).
@@ -57,69 +58,46 @@ This repository manages a remote, HTTPS-protected Model Context Protocol (MCP) g
 ## Security & Secret Hygiene Rules
 
 1. **Never commit secrets to git.** No Bearer tokens, API keys (`GEMINI_API_KEY`, `GEMINI_TOKEN`, etc.), `.env` / `*.env` files, or GCP Service Account JSON keys (`mcpx-agent-key.json`, `gcp-sa*.json`, etc.) may ever be committed or pushed.
-2. **Private config & credentials live in Google Drive folder `mcpx/` (`1E0Ml9EUgTNMEZDWNqxmMXoX_VM5A6mL0`).** The folder stores three files:
-   - `mcpx.agent.env` — GCP/agent infrastructure settings (`GCP_PROJECT_ID`, `DOMAIN`, `SERVICE_ACCOUNT_MAIN`).
-   - `mcpx.mcps.env` — All MCP gateway, OAuth 2.1, & server secrets (`MCP_BEARER_TOKEN`, `MCP_OAUTH_PASSWORD`, `MCP_OAUTH_SIGNING_KEY`, `MCP_OAUTH_CLIENT_ID`, `MCP_OAUTH_CLIENT_SECRET`, `GEMINI_TOKEN`, `SOCIALDATA_TOKEN`, etc.).
-   - `mcpx-agent-key.json` — GCP service account JSON key.
-   Always download them into an isolated `chmod 700` temporary directory with `chmod 600` file permissions (never inside the git repo), and delete the temporary directory (`rm -rf`) immediately after provisioning/deployment completes.
+2. **Private config & credentials live in environment variables**, not in files. In Claude Code on the web they are set on the cloud environment `mcpx`; elsewhere, export them in the shell that runs the scripts. `infra/.env.example` lists them:
+   - Infrastructure: `GCP_JSON` (service account key), `GCP_PROJECT_ID`, `DOMAIN` (or `MCP_SUBDOMAIN`).
+   - Gateway and server secrets: `MCP_BEARER_TOKEN`, `MCP_OAUTH_PASSWORD`, `MCP_OAUTH_SIGNING_KEY`, `MCP_OAUTH_CLIENT_ID`, `MCP_OAUTH_CLIENT_SECRET`, and each `${VAR}` used in `infra/servers/*.json`.
+   Never print their values or write them inside the git repo. The only stored copy the scripts make is `~/mcp-server/.env` (`chmod 600`) on the VM.
 3. **Never expose gateway or admin ports publicly.** Only Caddy binds host ports `80` and `443`. `mcpx-gateway` port `9000` (including its unauthenticated `/_healthz` and `/_readyz` endpoints) MUST stay internal to the Docker bridge network behind Caddy's `forward_auth` guard.
 4. **Defense in depth & token separation:** Both `Caddyfile` (`mcpx-oauth` `forward_auth`) and `mcpx-gateway` (`gateway.authTokens`) enforce `MCP_BEARER_TOKEN`, while `mcpx-oauth` requires `MCP_OAUTH_PASSWORD` to be explicitly set and distinct from `MCP_BEARER_TOKEN`.
 
 ## Agent Workflow & Runbook
 
-### 1. Prepare Cloud Environment & Fetch Credentials from Drive `mcpx/`
+### 1. Prepare the Session
 ```bash
 bash .agents/setup.sh
 export PATH="$HOME/google-cloud-sdk/bin:$PATH"
-
-# List Drive folder mcpx/ (1E0Ml9EUgTNMEZDWNqxmMXoX_VM5A6mL0) to confirm file IDs
-gdrive readonly ls 1E0Ml9EUgTNMEZDWNqxmMXoX_VM5A6mL0
-
-# Create a restricted temporary directory for secrets (NEVER inside the git repo)
-WORK_TMP="$(mktemp -d /tmp/mcpx-secrets.XXXXXX)"
-chmod 700 "$WORK_TMP"
-export CLOUDSDK_CONFIG="$WORK_TMP/gcloud_cfg"
-
-# Download mcpx-agent-key.json, mcpx.agent.env, and mcpx.mcps.env with strict permissions
-gdrive readonly download <MCPX_AGENT_KEY_FILE_ID> --out "$WORK_TMP/mcpx-agent-key.json"
-gdrive readonly download <MCPX_AGENT_ENV_FILE_ID> --out "$WORK_TMP/mcpx.agent.env"
-gdrive readonly download <MCPX_MCPS_ENV_FILE_ID> --out "$WORK_TMP/mcpx.mcps.env"
-chmod 600 "$WORK_TMP/mcpx-agent-key.json" "$WORK_TMP/mcpx.agent.env" "$WORK_TMP/mcpx.mcps.env"
 ```
+The variables from rule 2 must already be in the environment; there are no files to download. Check names only, for example `compgen -e | grep -E '^(GCP_|MCP_|DOMAIN)'`.
 
-### 2. Authenticate `gcloud` & Load Runtime Variables
-```bash
-gcloud auth activate-service-account --key-file="$WORK_TMP/mcpx-agent-key.json"
-set -a && source "$WORK_TMP/mcpx.agent.env" && source "$WORK_TMP/mcpx.mcps.env" && set +a
-```
-*(Note: scripts accept either `MCP_SUBDOMAIN` or `DOMAIN` from `mcpx.agent.env`, falling back to `DOMAIN` when `MCP_SUBDOMAIN` is unset, and pass MCP server tokens from `mcpx.mcps.env` via `MCPS_ENV_FILE`.)*
+### 2. GCP Access
+Prefix every command that talks to GCP with `bash scripts/gcp-run.sh`. It signs `gcloud` in from `GCP_JSON` and removes the credentials afterwards. With your own `gcloud` login, leave the prefix out.
 
-*(Deploy scripts SSH as `VM_SSH_USER` (default `antigravity`, the owner of `~/mcp-server` on the VM) through the IAP tunnel (`USE_IAP_SSH=1`). In a cloud session, first `unset CLOUDSDK_AUTH_ACCESS_TOKEN`, which would override the activated service account, and set `SSH_KEY_EXPIRE_AFTER=1h` so the throwaway SSH key does not stay in project metadata.)*
+*(Deploy scripts SSH as `VM_SSH_USER` (default `antigravity`, the owner of `~/mcp-server` on the VM) through the IAP tunnel (`USE_IAP_SSH=1`).)*
 
 ### 3. Provision GCP Infrastructure
 ```bash
-bash scripts/provision-gcp.sh
+bash scripts/gcp-run.sh bash scripts/provision-gcp.sh
 ```
 Pause after this step if DNS is not yet pointed: update the `A` record for `${MCP_SUBDOMAIN:-${DOMAIN:-mcpx.duckdns.org}}` to the printed Static External IP and confirm with `dig +short A "${MCP_SUBDOMAIN:-${DOMAIN:-mcpx.duckdns.org}}" @1.1.1.1`.
 
 ### 4. Deploy & Verify Gateway on VM
 ```bash
-MCPS_ENV_FILE="$WORK_TMP/mcpx.mcps.env" bash scripts/mcp-servers.sh deploy
+bash scripts/gcp-run.sh bash scripts/mcp-servers.sh deploy
 ```
 To also run a live `gemini_generate_sound` MP3 verification during E2E checks:
 ```bash
-MCPS_ENV_FILE="$WORK_TMP/mcpx.mcps.env" E2E_EXTRA_ARGS="--call-gemini-sound" bash scripts/mcp-servers.sh deploy
+E2E_EXTRA_ARGS="--call-gemini-sound" bash scripts/gcp-run.sh bash scripts/mcp-servers.sh deploy
 ```
+A deploy stops if it would remove a key from the VM `.env`. To remove one on purpose, set `ALLOW_ENV_REMOVAL=1`.
 
 Inspect live tools from the CLI after deployment:
 ```bash
-AGENT_ENV_FILE="$WORK_TMP/mcpx.agent.env" MCPS_ENV_FILE="$WORK_TMP/mcpx.mcps.env" \
-  bash scripts/inspect.sh --list
-```
-
-Always delete temporary secret files immediately after finishing:
-```bash
-rm -rf "$WORK_TMP"
+bash scripts/inspect.sh --list
 ```
 
 ### 5. Adding New MCP Servers, Tool Groups & Skills
@@ -127,7 +105,7 @@ rm -rf "$WORK_TMP"
 - **Repo-hosted `uv` servers:** follow `servers/mcp-code-standards.md`; place scripts in `servers/<name>/server.py` using PEP 723 inline script metadata and run via `uv run --script /servers/<name>/server.py` so `/servers` stays mounted `:ro` and dependencies cache in `uv-cache`.
 - **Tool groups:** create `infra/groups/<group-name>.json` with `"groups": { "<group-name>": { "enabled": true, "description": "...", "servers": { "<server>": "*" | ["<tool>", ...] } } }`. Toggle `"enabled": false` in the same file to disable it.
 - **Skills:** create `skills/<skill-name>/SKILL.md` with YAML frontmatter (`name`, `description`, optional `server`) and any bundled reference files inside `skills/<skill-name>/`, then redeploy (`--check-config` validates frontmatter automatically).
-- **Secrets:** reference secrets via `${ENV_VAR}` in `infra/servers/<name>.json` (`mcpx-gateway` expands env vars from the container environment) and store real values only in `mcpx.mcps.env` inside Drive folder `mcpx/` and `~/mcp-server/.env` (`chmod 600`) on the VM.
+- **Secrets:** reference secrets via `${ENV_VAR}` in `infra/servers/<name>.json` (`mcpx-gateway` expands env vars from the container environment) and set the real values as environment variables (rule 2). A deploy sends a server only the variables its JSON references, so list optional settings in its `env` block too.
 
 ### 6. Testing & Profiling Policy (E2E / Integration Only — No Unit Tests)
 This repository intentionally uses **only E2E and integration tests** (no unit tests or mocked tests — see `.agents/skills/testing/SKILL.md`).
@@ -136,7 +114,7 @@ This repository intentionally uses **only E2E and integration tests** (no unit t
   - `python3 -c "import yaml; yaml.safe_load(open('infra/docker-compose.yml'))"`
   - `jq empty .agents/environment.json infra/config.json infra/servers/*.json infra/groups/*.json`
   - `python3 -m py_compile infra/gateway/mcpx_gateway/*.py infra/oauth/server.py servers/*/*.py scripts/e2e-test.py scripts/mcp-call.py`
-  - `bash -n .agents/setup.sh scripts/provision-gcp.sh scripts/mcp-servers.sh scripts/deploy-vm.sh scripts/inspect.sh`
+  - `bash -n .agents/setup.sh scripts/gcp-run.sh scripts/provision-gcp.sh scripts/mcp-servers.sh scripts/deploy-vm.sh scripts/inspect.sh`
 - **Live E2E integration tests & latency profiling:**
   ```bash
   python3 scripts/e2e-test.py --iterations 5
@@ -152,7 +130,7 @@ This repository intentionally uses **only E2E and integration tests** (no unit t
 ### 7. Connecting to & Debugging `huji-slurm`
 1. **Connecting to HUJI (`phoenix`):**
    - Check `connection_status` first (`login_configured`, `password_configured`, `work_dir`, `pinned_hosts`, `last_auth_details`, `last_error`).
-   - Never ask for an OTP before a deploy completes (OTPs expire in ~30 s and any gateway restart drops the session). Once deployed and ready, ask the user for a fresh 6-digit OTP and call `connect(otp)` immediately via MCP or `printf '{"otp":"..."}' | AGENT_ENV_FILE=... MCPS_ENV_FILE=... python3 scripts/mcp-call.py huji-slurm connect --stdin`.
+   - Never ask for an OTP before a deploy completes (OTPs expire in ~30 s and any gateway restart drops the session). Once deployed and ready, ask the user for a fresh 6-digit OTP and call `connect(otp)` immediately via MCP or `printf '{"otp":"..."}' | python3 scripts/mcp-call.py huji-slurm connect --stdin`.
    - **Never retry a failed login:** inspect `stage` (`tcp` / `host_key` / `otp` / `password`) and `auth_details` (`auth_methods_attempted`, `kbdint_challenges`, `auth_banners`), fix the root cause, and ask the user for a new OTP.
 2. **Debugging SSH, gateway, or server issues:**
    - Call `connection_status` for `last_auth_details`, `last_command`, `last_error`, and `pinned_hosts`.

@@ -11,35 +11,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from pathlib import Path
 import sys
 import urllib.error
 import urllib.request
 from typing import Any
-
-
-def _load_env_file(path_str: str) -> dict[str, str]:
-    path = Path(path_str)
-    if not path.is_file():
-        raise FileNotFoundError(f"Env file not found: {path}")
-
-    values: dict[str, str] = {}
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.rstrip("\r").strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("export "):
-            line = line[len("export ") :].lstrip()
-        if "=" not in line:
-            continue
-        key, val = line.split("=", 1)
-        key = key.strip()
-        val = val.strip()
-        if len(val) >= 2 and ((val[0] == val[-1] == '"') or (val[0] == val[-1] == "'")):
-            val = val[1:-1]
-        if key:
-            values[key] = val
-    return values
 
 
 def _resolve_endpoint(base_url: str, target: str) -> str:
@@ -141,33 +116,17 @@ def main() -> int:
         help="HTTP timeout in seconds (default: 180)",
     )
     parser.add_argument(
-        "--agent-env",
-        default=os.environ.get("AGENT_ENV_FILE", ""),
-        help="Optional path to mcpx.agent.env (default: $AGENT_ENV_FILE)",
-    )
-    parser.add_argument(
-        "--mcps-env",
-        default=os.environ.get("MCPS_ENV_FILE", ""),
-        help="Optional path to mcpx.mcps.env (default: $MCPS_ENV_FILE)",
-    )
-    parser.add_argument(
         "--raw",
         action="store_true",
         help="Print raw JSON-RPC result object instead of extracted content",
     )
     args = parser.parse_args()
 
-    env_vals = dict(os.environ)
-    if args.agent_env:
-        env_vals.update(_load_env_file(args.agent_env))
-    if args.mcps_env:
-        env_vals.update(_load_env_file(args.mcps_env))
-
-    host = (env_vals.get("MCP_SUBDOMAIN") or "").strip() or (env_vals.get("DOMAIN") or "").strip()
-    token = (env_vals.get("MCP_BEARER_TOKEN") or "").strip()
+    host = (os.environ.get("MCP_SUBDOMAIN") or "").strip() or (os.environ.get("DOMAIN") or "").strip()
+    token = (os.environ.get("MCP_BEARER_TOKEN") or "").strip()
     if not host or not token:
         print(
-            "ERROR: Set MCP_SUBDOMAIN/DOMAIN and MCP_BEARER_TOKEN (or pass --agent-env and --mcps-env).",
+            "ERROR: Set MCP_SUBDOMAIN/DOMAIN and MCP_BEARER_TOKEN.",
             file=sys.stderr,
         )
         return 2

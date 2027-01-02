@@ -59,6 +59,6 @@ so every `<name>` server behaves uniformly behind `mcpx-gateway` over stdio and 
 2. `infra/servers/<name>.json` — `"enabled": true`, `uv run --script`, `${ENV_VAR}` references, `"MCPX_LOG_DIR": "/var/log/mcpx"`, `"timeout"`.
 3. `infra/docker-compose.yml` — named volume only if the server persists non-`/var/log/mcpx` state.
 4. `servers/mcpx-logs/server.py` — add any new secret env var names to `SECRET_KEYS`.
-5. `infra/.env.example` — add non-secret commented env placeholders (and store real values only in `mcpx.mcps.env` in Drive).
+5. `infra/.env.example` — add non-secret commented env placeholders (real values live only in environment variables, never in git).
 6. `scripts/e2e-test.py` — add `DEFAULT_SERVERS`, `run_<name>_e2e`, unified `/mcp` expectations, and `main()` dispatch.
 7. `README.md` & `AGENTS.md` — add the server to the architecture/table and secret docs.

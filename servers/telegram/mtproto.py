@@ -318,7 +318,7 @@ class MTProtoClient:
         if not raw_id or not api_hash or not session_str:
             raise ConfigError(
                 "Telegram MTProto credentials are not configured "
-                "(set TELEGRAM_API_ID, TELEGRAM_API_HASH, and TELEGRAM_SESSION_STRING in mcpx.mcps.env). "
+                "(set TELEGRAM_API_ID, TELEGRAM_API_HASH, and TELEGRAM_SESSION_STRING in the deploy environment). "
                 "Anonymous public channel tools (search_public_channels, get_channel_info, get_message_context, "
                 "extract_channel_leads) remain available via t.me/s/ web preview."
             )
